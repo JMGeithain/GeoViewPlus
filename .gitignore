@@ -2,3 +2,13 @@ __pycache__/
 *.pyc
 build/
 dist/
+
+# Lazarus
+lib/
+*.res
+*.exe
+*.compiled
+*.lps
+releases/0.8.0/GeoViewPlus
+releases/0.8.0/test/dump
+releases/0.8.0/test/mp
