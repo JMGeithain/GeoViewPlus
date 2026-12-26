@@ -9,10 +9,17 @@ interface
 uses
   Classes, SysUtils, geoscore, gvpimages, gvpcontext;
 
+// Schreibt Ergebnisse nach außen: CSV-/HTML-Listen, Export aller
+// Token-Icons und (Windows) den Explorer-Kontextmenü-Eintrag. Bekommt
+// fertige Zeilen (TCsvRow), weiß nichts von Fenstern.
+// TExportProgress meldet den Fortschritt an die Oberfläche.
 type
   TCsvRow = array of string;
   TExportProgress = procedure(K, N: Integer) of object;
 
+// Die Spalten der CSV-Datei in fester Reihenfolge. RowFor füllt
+// sie über die Namen, damit Reihenfolge und Inhalt nicht
+// auseinanderlaufen können.
 const
   CSV_COLUMNS: array[0..16] of string = ('GEOS-Name', 'DOS-Name', 'Ordner', 'Typ', 'GEOS-Version', 'Token',
     'Token-ID', 'Ersteller', 'Ersteller-Token-ID', 'Release', 'Protokoll', 'Größe', 'Erstellt',
@@ -38,6 +45,10 @@ implementation
 uses
   base64, LazUTF8 {$ifdef windows}, Registry{$endif};
 
+// Sonderzeichen für HTML entschärfen: Dateinamen und Notizen
+// dürfen die Seite nicht zerbrechen oder als Markup wirken.
+// Zeichenweise ersetzen, & zuerst gedacht - hier in einem Durchlauf,
+// damit schon ersetzte Teile nicht doppelt ersetzt werden.
 function HtmlEscape(const S: string): string;
 var
   i: Integer;
@@ -63,6 +74,11 @@ begin
   Result := -1;
 end;
 
+// Listeneintrag in Export-Zeile übersetzen; Put schreibt über den
+// Spaltennamen. Je Art andere Felder: Ordner/Installation, Verknüp-
+// fung (Ziel in Notizen), GEOS-Datei (alle Kopfdaten), DOS-Datei.
+// Token-IDs nur mit Token; Umbrüche in Notizen werden Leerzeichen,
+// damit eine CSV-Zeile eine Zeile bleibt. Größe/Zeit zuletzt für alle.
 function RowFor(E: TEntry; const FolderLabel: string): TCsvRow;
 
   procedure Put(const Col, V: string);
@@ -121,6 +137,9 @@ begin
   if E.HasTime then Put('Geändert', FmtMTime(E.MTime));
 end;
 
+// Ein CSV-Feld sichern: Enthält es Trennzeichen, Anführungszeichen
+// oder Zeilenumbruch, wird es in Anführungszeichen gesetzt und
+// innere verdoppelt - so bleibt die Datei in Excel lesbar.
 function CsvField(const S: string): string;
 begin
   if (Pos(';', S) > 0) or (Pos('"', S) > 0) or (Pos(#13, S) > 0) or (Pos(#10, S) > 0) then
@@ -142,6 +161,8 @@ begin
   Result := Result + #13#10;
 end;
 
+// Text als UTF-8 schreiben; auf Wunsch mit BOM am Anfang, damit
+// Excel die Umlaute richtig erkennt statt sie zu verhunzen.
 procedure WriteText(const APath, Text: string; Bom: Boolean);
 var
   fs: TFileStream;
@@ -158,6 +179,8 @@ begin
 end;
 
 { semicolon CSV, UTF-8 with BOM so Excel shows umlauts correctly }
+// CSV schreiben: Kopfzeile aus CSV_COLUMNS, dann alle Zeilen;
+// erst als ein Text gesammelt, dann in einem Zug geschrieben.
 procedure WriteCsv(const APath: string; const Rows: array of TCsvRow);
 var
   s: string;
@@ -168,6 +191,10 @@ begin
   WriteText(APath, s, True);
 end;
 
+// Das Aussehen der HTML-Listen steckt als CSS im Kopf der Datei,
+// damit die exportierte Seite ohne Zusatzdateien auskommt.
+// td.ic ist die graue Icon-Zelle; pixelated hält die kleinen
+// Icons scharf statt weichgerechnet.
 const
   HTML_CSS = 'body{font:13px Segoe UI,Arial,sans-serif;margin:24px;color:#222;background:#f4f4f2}' + LineEnding +
     'h1{font-size:19px;margin:0 0 4px}p.sub{color:#555;margin:0 0 14px}' + LineEnding +
@@ -177,6 +204,9 @@ const
     'td.ic img{image-rendering:pixelated}.mono{font-family:Consolas,monospace;font-size:12px}' + LineEnding +
     '.small{color:#666;font-size:11px}';
 
+// Icon als PNG-Bytes in Base64 verwandeln, damit es direkt in die
+// HTML-Datei eingebettet werden kann (data:-Adresse) und keine
+// Bilddateien daneben liegen müssen.
 function PngBase64(const Img: TRGBAImage): string;
 var
   b: TBytes;
@@ -195,6 +225,10 @@ begin
   if TryStrToInt64(V, n) then Result := FmtSize(n) else Result := V;
 end;
 
+// HTML-Liste: SHOW wählt die Spalten (weniger als CSV, dafür Icon);
+// Ordner-Spalte nur, wenn Ordner angegeben sind. Token/Ersteller mit
+// '/ID', Größen mit Tausenderpunkten, Technik-Spalten Monospace, alles
+// durch HtmlEscape. Zeilen sammeln, am Ende als eine Datei schreiben.
 procedure WriteHtml(const APath, Title, Subtitle: string; const Images: array of TRGBAImage;
   const HasImage: array of Boolean; const Rows: array of TCsvRow);
 const
@@ -248,6 +282,10 @@ begin
 end;
 
 { file name for a token that stays unique on case-insensitive Windows file systems }
+// Eindeutiger Dateiname aus einem Token, auch auf Windows: lesbarer
+// Teil (Sonderzeichen '_') + Hex aller Bytes + Hersteller-ID. Warum
+// Hex: Tokens nur in Schreibweise/Sonderzeichen verschieden würden
+// sonst dieselbe Datei überschreiben.
 function SafeTokenName(const Tok: string; Manuf: Integer): string;
 var
   i: Integer;
@@ -263,6 +301,8 @@ begin
   Result := readable + '-' + hex + '_' + IntToStr(Manuf);
 end;
 
+// Vergleich für die Sortierung: erst Token ohne Rücksicht auf
+// Groß-/Kleinschreibung, bei Gleichheit die Hersteller-ID.
 function CompareTokens(const A, B: TTokenEntry): Integer;
 begin
   Result := CompareStr(LowerCase(A.Token), LowerCase(B.Token));
@@ -270,6 +310,10 @@ begin
 end;
 
 { stable sort by (lower-case token, manufacturer), like Python's sorted() }
+// Token-Einträge sortiert zurückgeben (Einfügesortierung, stabil und
+// hier schnell genug): Jedes Element rückt nach links an seinen Platz.
+// Die Ergebnisliste besitzt die Einträge nicht (Create(False)) - sie
+// gehören weiter der Datenbank.
 function SortedEntries(DB: TTokenDB): TTokenEntryList;
 var
   arr: array of TTokenEntry;
@@ -294,6 +338,11 @@ begin
 end;
 
 { write icons of every token as PNG and ICO plus index.csv / index.html; returns the count }
+// Alle Token-Icons exportieren: je Token PNG+ICO des besten Icons, auf
+// Wunsch alle Varianten als PNG (Name mit Größe/Formatkürzel FN), dazu
+// index.csv/index.html; %COUNT% wird am Ende ersetzt (Anzahl steht erst
+// dann fest). Ohne brauchbares Icon überspringen; Fortschritt nur alle
+// 25 Einträge melden. Rückgabe: Anzahl exportierter Tokens.
 function ExportTokenDB(DB: TTokenDB; const Folder: string; AllVariants: Boolean;
   Progress: TExportProgress): Integer;
 const
@@ -358,6 +407,8 @@ end;
 
 { Explorer context menu }
 
+// Für diese Dateiendungen (plus Ordner) wird der Explorer-
+// Eintrag 'Mit GeoViewPlus öffnen' angeboten.
 const
   CONTEXT_EXTS: array[0..6] of string = ('.geo', '.000', '.001', '.002', '.003', '.db', '.vm');
 
@@ -378,6 +429,10 @@ begin
 end;
 {$endif}
 
+// Kontextmenü nur für den aktuellen Benutzer (HKEY_CURRENT_USER, keine
+// Adminrechte): je Schlüssel Beschriftung+Icon, darunter command mit
+// Startbefehl. Fehler gibt klare Meldung statt halbem Eintrag;
+// außerhalb von Windows wird das so gemeldet.
 procedure RegisterContextMenu;
 {$ifdef windows}
 var
@@ -407,6 +462,9 @@ begin
 end;
 {$endif}
 
+// Einträge wieder entfernen: erst den command-Unterschlüssel,
+// dann den Schlüssel selbst, für Ordner und alle Endungen.
+// Außerhalb von Windows gibt es nichts zu tun.
 procedure UnregisterContextMenu;
 {$ifdef windows}
 var

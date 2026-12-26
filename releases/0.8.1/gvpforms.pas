@@ -10,6 +10,10 @@ uses
   Classes, SysUtils, SyncObjs, Forms, Controls, StdCtrls, ExtCtrls, ComCtrls, Dialogs, Graphics,
   geoscore, gvpimages, gvpcontext, gvpexport;
 
+// Diese Unit enthält die Nebenfenster: Suche, Token-Datenbank-
+// Browser und Info-Dialog. Alle Fenster werden im Code gebaut
+// (keine .lfm-Dateien), damit alles an einer Stelle lesbar ist.
+// CELL_W/CELL_H ist die feste Icon-Zelle in den Listen.
 const
   APP_NAME = 'GeoViewPlus';
   APP_VERSION = '0.8.1';
@@ -20,11 +24,17 @@ type
   TJumpEvent = procedure(const APath: string) of object;
   TFolderFunc = function: string of object;
 
+// Ein Suchtreffer: Pfad plus schon gelesener GEOS-Kopf, damit die
+// Anzeige nichts erneut von der Platte lesen muss.
   THit = record
     Path: string;
     H: TGeosHeader;
   end;
 
+// Suche im eigenen Thread, damit das Fenster bedienbar bleibt. Treffer
+// landen in der Warteschlange HitQueue, durch Lock geschützt (Thread
+// und Oberfläche greifen gleichzeitig zu). Count zählt geprüfte
+// Dateien, Done meldet das Ende.
   TSearchThread = class(TThread)
   private
     FTop: string;
@@ -43,6 +53,10 @@ type
     destructor Destroy; override;
   end;
 
+// Suchfenster: Eingaben oben, Trefferliste darunter, Statuszeile unten.
+// Ein Timer holt regelmäßig Treffer aus der Warteschlange in die Liste.
+// FJump meldet den Doppelklick ans Hauptfenster, FFolderFn liefert den
+// aktuellen Ordner als möglichen Suchbereich.
   TSearchForm = class(TForm)
   private
     FCtx: TGeosContext;
@@ -76,6 +90,9 @@ type
     destructor Destroy; override;
   end;
 
+// Token-Browser: zeigt alle Einträge der Token-Datenbank mit
+// Icon. Gefüllt wird in kleinen Portionen per Timer, damit das
+// Fenster sofort erscheint statt erst nach dem letzten Icon.
   TTokenForm = class(TForm)
   private
     FDB: TTokenDB;
@@ -101,6 +118,8 @@ implementation
 uses
   LCLType;
 
+// Das Logo liegt als PNG-Bytes in logo.inc und wird hier
+// eingebunden, damit keine Bilddatei neben dem Programm nötig ist.
 const
 {$I logo.inc}
 
@@ -132,6 +151,9 @@ end;
 { ---------------------------------------------------------------------------
   search thread }
 
+// Suchauftrag merken, Sperre anlegen und sofort loslaufen;
+// FreeOnTerminate aus, weil das Fenster den Thread beim
+// Schließen selbst stoppen und freigeben muss.
 constructor TSearchThread.Create(const ATop: string; const AQuery: TSearchQuery);
 begin
   FTop := ATop;
@@ -147,6 +169,9 @@ begin
   inherited Destroy;
 end;
 
+// Wird aus dem Such-Thread für jeden Treffer aufgerufen:
+// Nur kurz unter Sperre in die Warteschlange legen und sofort
+// weiter - die Oberfläche darf hier nicht angefasst werden.
 procedure TSearchThread.Hit(const APath: string; const H: TGeosHeader);
 var
   n: Integer;
@@ -162,16 +187,23 @@ begin
   end;
 end;
 
+// Rückfrage der Suche: Soll abgebrochen werden? Das ist genau
+// das Terminated des Threads (Fenster zu oder neue Suche).
 function TSearchThread.StopFn: Boolean;
 begin
   Result := Terminated;
 end;
 
+// Fortschritt merken: so viele Dateien wurden schon geprüft;
+// die Statuszeile liest den Wert beim nächsten Timer-Tick.
 procedure TSearchThread.Prog(N: Integer);
 begin
   Count := N;
 end;
 
+// Die eigentliche Suche (in geoscore) mit den drei Rückrufen
+// Treffer/Stopp/Fortschritt. Fehler werden geschluckt, Done wird
+// in jedem Fall gesetzt, damit die Anzeige sauber endet.
 procedure TSearchThread.Execute;
 begin
   try
@@ -184,10 +216,15 @@ end;
 { ---------------------------------------------------------------------------
   search window }
 
+// Auswahl der Dateiart im Suchfenster; 'alle' bedeutet kein Filter.
 const
   KINDS: array[0..6] of string = ('alle', 'Anwendungen', 'Treiber', 'Bibliotheken', 'Programme', 'Dokumente',
     'Daten');
 
+// Suchfenster bauen: Panel mit Beschriftungen (Lbl) und Eingaben (Ed),
+// vorbelegt aus Q; Art-Auswahl, Suchbereich (Installation/Ordner),
+// Knöpfe Suchen/CSV; Liste füllt den Rest, Statuszeile erklärt die
+// Eingaben. Mit Begriffen gestartet, sucht es per QueueAsyncCall selbst.
 constructor TSearchForm.CreateSearch(AOwner: TComponent; ACtx: TGeosContext; const ARoot: string;
   AFolderFn: TFolderFunc; const Q: TSearchQuery; AJump: TJumpEvent);
 var
@@ -322,6 +359,8 @@ begin
     Application.QueueAsyncCall(@AsyncStart, 0);
 end;
 
+// Offene Async-Aufrufe abmelden und den Such-Thread stoppen,
+// bevor das Fenster verschwindet - sonst griffe er ins Leere.
 destructor TSearchForm.Destroy;
 begin
   Application.RemoveAsyncCalls(Self);
@@ -329,12 +368,16 @@ begin
   inherited Destroy;
 end;
 
+// Beim Schließen Suche stoppen und Fenster wirklich freigeben
+// (caFree), statt es nur zu verstecken.
 procedure TSearchForm.FormClose(Sender: TObject; var CloseAction: TCloseAction);
 begin
   StopThread;
   CloseAction := caFree;
 end;
 
+// Timer aus, Thread zum Anhalten auffordern und abwarten;
+// erst dann freigeben, damit er keine Treffer mehr ablegt.
 procedure TSearchForm.StopThread;
 begin
   if FTimer <> nil then FTimer.Enabled := False;
@@ -346,6 +389,9 @@ begin
   end;
 end;
 
+// Eingaben in eine Suchanfrage übersetzen: Leerzeichen an den
+// Rändern weg, Token-ID nur übernehmen, wenn sie eine gültige
+// Zahl ohne Vorzeichen ist - sonst gilt 'keine ID angegeben'.
 function TSearchForm.GetQuery: TSearchQuery;
 var
   m: Integer;
@@ -361,6 +407,8 @@ begin
   Result.Kind := FKind.Text;
 end;
 
+// Eingabetaste in einem Feld startet die Suche wie der Knopf;
+// Key auf 0 setzen, damit kein Piepton/Weiterreichen folgt.
 procedure TSearchForm.EditKey(Sender: TObject; var Key: Word; Shift: TShiftState);
 begin
   if Key = VK_RETURN then
@@ -375,6 +423,10 @@ begin
   StartClick(nil);
 end;
 
+// Suche starten: Ohne jeden Begriff erst nachfragen, weil dann
+// alle GEOS-Dateien gelistet würden. Alten Lauf stoppen,
+// Suchbereich bestimmen (Installation oder aktueller Ordner),
+// Liste und Bilder leeren und neuen Thread plus Timer starten.
 procedure TSearchForm.StartClick(Sender: TObject);
 var
   q: TSearchQuery;
@@ -399,6 +451,11 @@ begin
   FTimer.Enabled := True;
 end;
 
+// Timer-Tick: höchstens 40 Treffer unter Sperre aus der Warteschlange
+// holen (Rest nächster Tick), damit die Oberfläche flüssig bleibt.
+// Zeile mit Namen, Ordner relativ zum Suchbereich, Typ, Token/Erstel-
+// ler; it.Data merkt den FResults-Index. Icon über FCtx.Resolve,
+// Fehler lassen die Zeile ohne Bild. Am Ende Timer aus, Zahl anzeigen.
 procedure TSearchForm.Poll(Sender: TObject);
 var
   batch: array of THit;
@@ -472,6 +529,10 @@ begin
   FStatus.SimpleText := Format('Suche … %d Dateien geprüft, %d Treffer', [FThread.Count, FFound]);
 end;
 
+// Treffer als CSV speichern: Ohne Treffer nur ein Hinweis.
+// Sonst Dateidialog, dann je Zeile einen vorübergehenden TEntry
+// aus Treffer und Dateidaten (Größe/Zeit) bauen und RowFor die
+// Export-Zeile machen lassen - dieselbe Logik wie im Hauptfenster.
 procedure TSearchForm.CsvClick(Sender: TObject);
 var
   dlg: TSaveDialog;
@@ -524,6 +585,8 @@ begin
   end;
 end;
 
+// Doppelklick: Hauptfenster per FJump zur Datei springen lassen;
+// das Suchfenster bleibt offen.
 procedure TSearchForm.ListDbl(Sender: TObject);
 begin
   if (FList.Selected <> nil) and Assigned(FJump) then
@@ -542,6 +605,9 @@ end;
 { ---------------------------------------------------------------------------
   token database browser }
 
+// Token-Browser aufbauen: Liste mit Name, Token, ID und Anzahl
+// der Icon-Varianten. Die Einträge kommen sortiert herein;
+// der Timer mit 1 ms füllt sie in Portionen (Fill).
 constructor TTokenForm.CreateFor(AOwner: TComponent; ADB: TTokenDB; const APath: string);
 begin
   inherited CreateNew(AOwner);
@@ -581,6 +647,10 @@ begin
   CloseAction := caFree;
 end;
 
+// Je Timer-Tick 40 Einträge eintragen, damit das Fenster nicht
+// hängt, während hunderte Icons gezeichnet werden. Gezählt
+// werden nur echte Grafiken; das beste Icon kommt in die Zelle.
+// Sind alle drin, schaltet sich der Timer selbst ab.
 procedure TTokenForm.Fill(Sender: TObject);
 var
   k, n, g: Integer;
@@ -625,6 +695,14 @@ end;
 { ---------------------------------------------------------------------------
   about }
 
+// Info-Dialog von Hand: Logo links, Titel/Text rechts, Schließen-Knopf
+// unten rechts (Default+Cancel: Eingabe/Esc). AutoSize lässt das Fenster
+// mit dem Text wachsen; Logo-Fehler lässt die Stelle leer statt den
+// Dialog zu verhindern. ShowModal wartet, dann immer freigeben.
+// Info-Dialog von Hand: Logo links, Titel/Text rechts, Schließen-Knopf
+// unten rechts (Default+Cancel: Eingabe/Esc). AutoSize lässt das Fenster
+// mit dem Text wachsen; Logo-Fehler lässt die Stelle leer statt den
+// Dialog zu verhindern. ShowModal wartet, dann immer freigeben.
 procedure ShowAbout(AOwner: TForm);
 var
   d: TForm;

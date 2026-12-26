@@ -10,6 +10,10 @@ interface
 uses
   Classes, SysUtils, fgl, geoscore, gvpimages;
 
+// Installations-Kontext: Wo ist die GEOS-Installation, welche Token-
+// Datenbank gilt, welche Apps gibt es (für Dokument-Icons)? TEntry
+// bündelt alles über eine Listenzeile, damit die Oberfläche nichts
+// erneut lesen muss. DirName gehört dem Eintrag, Owner nicht (Cache).
 type
   { one row of the file list }
   TEntry = class
@@ -42,6 +46,10 @@ type
   end;
   TEntryList = specialize TFPGObjectList<TEntry>;
 
+// Der Index-Thread durchsucht im Hintergrund den WORLD-Ordner nach
+// Programmen. Warum ein Thread: Das kann bei großen Installationen
+// dauern und darf das Fenster nicht einfrieren. FGen (Generation)
+// verrät ihm, ob sein Ergebnis noch zum aktuellen Ordner gehört.
   TGeosContext = class;
 
   TIndexThread = class(TThread)
@@ -91,6 +99,10 @@ type
     function Standard(const TypeName: string): TIconSet;
   end;
 
+// Freie Helfer der Unit: InstallKind erkennt die GEOS-Generation,
+// ReadHead liest nur den Dateikopf, FmtSize/FmtMTime formatieren
+// für die Anzeige, TrimZ putzt Token-Texte, AppKey baut den
+// Schlüssel für das App-Verzeichnis.
 function InstallKind(const Folder: string): string;
 function ReadHead(const APath: string; N: Integer = $110): TBytes;
 function FmtSize(N: Int64): string;
@@ -139,6 +151,9 @@ begin
   Result := FormatDateTime('dd"."mm"."yyyy hh":"nn', T);
 end;
 
+// Installationsart am Signatur-Byte der Token-Datenbank erkennen:
+// SIG_V1 bedeutet GeoWorks 1.x, sonst GEOS 2.x/FreeGEOS. Ohne
+// Datenbank ist es keine (erkennbare) Installation: leerer Text.
 function InstallKind(const Folder: string): string;
 var
   db: string;
@@ -159,6 +174,9 @@ end;
 
 { TIndexThread }
 
+// Thread sofort starten (inherited Create(False)), aber nicht
+// selbst freigeben (FreeOnTerminate aus), weil der Kontext ihn
+// beim Ordnerwechsel gezielt stoppen und abwarten muss.
 constructor TIndexThread.Create(ACtx: TGeosContext; const AFolder: string; AGen: Integer);
 begin
   FCtx := ACtx;
@@ -175,6 +193,11 @@ begin
   inherited Destroy;
 end;
 
+// WORLD-Ordner rekursiv durchsuchen, sonst nur den aktuellen Ordner
+// flach. Scan sammelt Dateien/Ordner getrennt und sortiert (stabiles
+// Ergebnis); nur .geo-Programme mit gültigem Kopf kommen ins Verzeich-
+// nis, je Token die erste App. Count zählt für den Fortschritt.
+// Terminated/neue Generation bricht sofort ab (kein Überschreiben).
 procedure TIndexThread.Execute;
 
   procedure Scan(const Dir: string; Recursive: Boolean);
@@ -251,6 +274,10 @@ begin
   if not Terminated then Synchronize(@Finish);
 end;
 
+// Läuft per Synchronize im Haupt-Thread: Erst hier darf das
+// Ergebnis in den Kontext übernommen und die Oberfläche
+// benachrichtigt werden. Ist die Generation veraltet, wird das
+// Ergebnis verworfen statt falsch angezeigt.
 procedure TIndexThread.Finish;
 var
   i: Integer;
@@ -265,6 +292,10 @@ end;
 
 { TGeosContext }
 
+// Apps: Token-Schlüssel -> Programmpfad, #2 trennt Name und Wert
+// (#1 steckt schon im Schlüssel). FIcons ist der Cache der aus
+// Geoden gelesenen Icons, sortiert für schnelle Suche und mit
+// OwnsObjects, damit er seine Einträge selbst freigibt.
 constructor TGeosContext.Create;
 begin
   Apps := TStringList.Create;
@@ -274,6 +305,9 @@ begin
   FIcons.OwnsObjects := True;
 end;
 
+// Erst den Thread stoppen, dann Caches und Datenbank freigeben -
+// in dieser Reihenfolge, damit der Thread nichts mehr anfasst,
+// was schon weg ist.
 destructor TGeosContext.Destroy;
 begin
   StopIndex;
@@ -283,6 +317,10 @@ begin
   inherited Destroy;
 end;
 
+// Installationswurzel finden: Vom Ordner aus nach oben steigen,
+// bis eine Token-Datenbank oder eine GEOS.INI auftaucht. So
+// funktioniert die Erkennung auch tief in Unterordnern. An der
+// Laufwerkswurzel angekommen: leer zurückgeben.
 class function TGeosContext.FindRoot(const Folder: string): string;
 var
   cur, parent: string;
@@ -299,6 +337,10 @@ begin
   end;
 end;
 
+// Kontext auf einen Ordner einstellen. Der Schlüssel (R+Wurzel oder
+// F+Ordner) spart Arbeit: Gleiche Installation = Index/Cache bleiben
+// gültig. Bei Wechsel Generation erhöhen (alte Threads ungültig),
+// Verzeichnis/Cache leeren, Token-DB neu laden.
 function TGeosContext.OpenFor(const Folder: string): Boolean;
 var
   r, key: string;
@@ -321,6 +363,9 @@ begin
   if Assigned(FOnIndexDone) then FOnIndexDone(Self);
 end;
 
+// Index-Thread anhalten und wirklich abwarten (WaitFor), bevor
+// weitergemacht wird; die Rückmeldung wird vorher abgeklemmt,
+// damit kein veraltetes 'fertig' mehr ankommt.
 procedure TGeosContext.StopIndex;
 begin
   FOnIndexDone := nil;
@@ -332,6 +377,8 @@ begin
   end;
 end;
 
+// Neuen Indexlauf starten; ein laufender wird vorher gestoppt,
+// damit nie zwei Threads gleichzeitig dasselbe Verzeichnis füllen.
 procedure TGeosContext.StartIndex(const Folder: string; OnDone: TNotifyEvent);
 begin
   StopIndex;
@@ -350,6 +397,9 @@ begin
   Result := (FThread <> nil) and not FThread.Finished and not IndexDoneFlag;
 end;
 
+// Token-Datenbank laden; Fehler (kaputte Datei) werden geschluckt
+// und lassen TokenDB leer - das Programm arbeitet dann mit
+// Standard-Icons weiter statt abzustürzen.
 procedure TGeosContext.LoadTokenDB(const APath: string);
 begin
   FreeAndNil(TokenDB);
@@ -363,6 +413,10 @@ begin
   end;
 end;
 
+// Icons einer Geode mit Cache: Jede Datei wird nur einmal gelesen
+// und zerlegt, auch wenn viele Dokumente dieselbe App brauchen.
+// Auch ein Fehlschlag (nil) wird gemerkt, damit nicht bei jeder
+// Zeile erneut vergeblich gelesen wird.
 function TGeosContext.GeodeIcons(const APath: string): TGeodeIcons;
 var
   i: Integer;
@@ -379,6 +433,9 @@ begin
   Result := gi;
 end;
 
+// Programm zu einem Token suchen: erst exakt mit Hersteller-ID,
+// auf Wunsch (AnyManuf) auch mit beliebiger ID - manche Dokumente
+// tragen eine andere ID als die installierte App.
 function TGeosContext.FindApp(const Tok: string; Manuf: Integer; AnyManuf: Boolean): string;
 var
   i: Integer;
@@ -393,6 +450,9 @@ begin
     if Copy(Apps.Names[i], 1, Length(k)) = k then Exit(Apps.ValueFromIndex[i]);
 end;
 
+// Standard-Icon aus der Token-Datenbank je Dateityp: gAPP für
+// Programme, gDAT für Dokumente, FLDR für Ordner, sonst FILE.
+// Nur zurückgeben, wenn es auch ein brauchbares Bild hat.
 function TGeosContext.Standard(const TypeName: string): TIconSet;
 var
   tok: string;
@@ -408,6 +468,10 @@ begin
   if (e <> nil) and (e.BestIconDefault <> nil) then Result := e;
 end;
 
+// Icon-Quelle, beste zuerst: 1. Programme: eigenes Icon aus der Datei.
+// 2. Dokumente: Dokument-Icon aus der erzeugenden App (Creator-Token
+// -> App im Index -> deren Icon-Liste). 3. Token-Datenbank.
+// 4. Standard-Icon. Source beschreibt die Herkunft für Anzeige/Export.
 function TGeosContext.Resolve(const APath: string; const H: TGeosHeader; out Source: string): TIconSet;
 var
   gi: TGeodeIcons;
@@ -451,6 +515,9 @@ begin
   Result := Standard(H.TypeName);
 end;
 
+// Wie Resolve, aber für Verknüpfungen: Ziel-App über den Token
+// finden (hier exakt mit Hersteller-ID, AnyManuf aus), sonst
+// Token-Datenbank, sonst Standard je nach Ordner/Datei.
 function TGeosContext.ResolveLink(const L: TGeosLink; out Source: string): TIconSet;
 var
   app: string;
@@ -480,6 +547,10 @@ begin
   if L.IsDir then Result := Standard('Verzeichnis') else Result := Standard('Daten-Datei');
 end;
 
+// Verknüpfungsziel wiederfinden: Standardpfad (StdPath) ab Installa-
+// tionswurzel auflösen, dann jeden Pfadteil suchen. FindCase gleicht
+// Groß-/Kleinschreibung ab; sonst werden GEOS-Langnamen verglichen,
+// weil der Pfad Langnamen enthalten kann. Scheitert ein Teil: leer.
 function TGeosContext.LinkTarget(const L: TGeosLink): string;
 var
   cur, nxt, part, q, nm, sp: string;

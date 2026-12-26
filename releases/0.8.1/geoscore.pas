@@ -6,6 +6,18 @@
   (signature C7 45 C1 53).  Read-only; never modifies files.
 
   Möllerjaner (c) 2026 Johannes Möller }
+{ Überblick: Diese Unit ist die reine Lese-Logik von GeoViewPlus, ohne Oberfläche. }
+{ Sie liest Dateiköpfe, VM-/DB-Dateien, die Token-Datenbank, Moniker (Icons/Text), }
+{ Icons im Inneren von Apps (Geodes), Ordnerdateien und führt die Suche aus. }
+{ Vorbild ist GeoView von Rainer Bettsteller; angezeigt werden Langnamen, }
+{ Kopfdaten und Icons von GeoWorks 1.x, GEOS 2.x (Ensemble, NewDeal, Breadbox) }
+{ und FreeGEOS. Der Kern ist 1:1 aus geoscore.py (0.7.3) übertragen, damit }
+{ Pascal- und Python-Ausgaben zeichengleich bleiben (Vergleichstest in test/). }
+{ Wichtig: Alles ist nur lesend, keine GEOS-Datei wird verändert. }
+{ Zwei Generationen stehen nebeneinander: 1.x mit Signatur C7 45 CF 53 und }
+{ 200 Byte Kopf, 2.x bis FreeGEOS mit C7 45 C1 53 und 256 Byte Kopf. }
+{ Fast jede Zahl unten ist ein Format-Offset; er wird jeweils erklärt, }
+{ damit man die Bytes einer echten Datei danebenlegen und nachprüfen kann. }
 unit geoscore;
 
 {$mode objfpc}{$H+}
@@ -234,6 +246,11 @@ type
   TSearchStop = function: Boolean of object;
   TSearchProgress = procedure(N: Integer) of object;
 
+{ Die beiden Signaturen sind die ersten vier Bytes jeder GEOS-Datei. }
+{ Sie unterscheiden allein die Generation: CF steht für 1.x, C1 für 2.x. }
+{ PALETTE16 ist die feste GEOS-16-Farben-Palette (VGA-Standardwerte), }
+{ Index 0 schwarz bis 15 weiß; Icons mit 4 Bit je Pixel zeigen hierher. }
+{ Die Werte 170/85/255 sind die üblichen Zweidrittel-, Drittel- und Vollstufen. }
 const
   SIG_V1: array[0..3] of Byte = ($C7, $45, $CF, $53);
   SIG_V2: array[0..3] of Byte = ($C7, $45, $C1, $53);
@@ -297,6 +314,12 @@ const
 { ---------------------------------------------------------------------------
   byte helpers (out-of-range reads raise EGeos, like struct.error in Python) }
 
+{ Byte-Helfer: Alle GEOS-Zahlen sind Little-Endian, also niederwertiges Byte zuerst. }
+{ RdB liest ein Byte, RdW ein Wort (2 Byte), RdD ein Doppelwort (4 Byte). }
+{ Jeder Zugriff prüft die Grenzen und wirft sonst EGeos, statt still }
+{ fremde Bytes zu lesen; das entspricht struct.error im Python-Original. }
+{ Aufrufer fangen EGeos dort, wo eine kaputte Datei einfach kein Treffer ist. }
+{ RdSW ist dieselbe Wort-Lesung, aber vorzeichenbehaftet (Koordinaten). }
 function RdB(const D: TBytes; Off: Integer): Integer; inline;
 begin
   if (Off < 0) or (Off >= Length(D)) then raise EGeos.Create('range');
@@ -351,6 +374,11 @@ begin
       if D[i] <> Sig[i] then Exit(False);
 end;
 
+{ GeosText übersetzt ein Textfeld im GEOS-Zeichensatz nach UTF-8. }
+{ Bytes unter 80h sind ASCII und bleiben, darüber hilft GEOS_HIGH, }
+{ damit Umlaute und Sonderzeichen im Langnamen richtig erscheinen. }
+{ Ein Nullbyte beendet den Text, der Rest des festen Feldes ist Füllung. }
+{ Darum wird immer ein Bereich von-bis übergeben, nie eine Länge geraten. }
 function GeosText(const D: TBytes; AFrom, ATo: Integer): string;
 var
   i: Integer;
@@ -384,6 +412,11 @@ begin
   Result := True;
 end;
 
+{ LoadFile liest eine Datei ganz oder nur die ersten MaxBytes. }
+{ Für Köpfe reichen wenige hundert Bytes, das macht die Suche schnell. }
+{ Geöffnet wird nur lesend und ohne Sperre (fmShareDenyNone), damit }
+{ auch Dateien in einer laufenden Installation gelesen werden können. }
+{ Jeder Fehler ergibt nil statt einer Ausnahme: nicht lesbar heißt kein Treffer. }
 function LoadFile(const APath: string; MaxBytes: Integer): TBytes;
 var
   fs: TFileStream;
@@ -408,6 +441,11 @@ end;
 { ---------------------------------------------------------------------------
   file header }
 
+{ FmtDT deutet das 2.x-Feld Erstellt als DOS-Datum plus DOS-Zeit. }
+{ Unteres Wort Datum: Jahr ab 1980 in Bits 15-9, Monat 8-5, Tag 4-0. }
+{ Oberes Wort Zeit: Stunde Bits 15-11, Minute 10-5, Sekunden/2 Bits 4-0, }
+{ darum werden die Sekunden verdoppelt und sind immer gerade. }
+{ Null oder unplausible Werte ergeben leer statt eines Fantasiedatums. }
 function FmtDT(V: LongWord): string;
 var
   date, time, y, m, d, hh, mm, ss: Integer;
@@ -445,6 +483,12 @@ begin
   end;
 end;
 
+{ GeodeKind liest die Art eines Programms aus den GeodeAttrs-Bits: }
+{ 2000h Treiber, 4000h Bibliothek, 0200h Anwendung, sonst Programm. }
+{ Die Reihenfolge zählt: Ein Treiber mit Anwendungsbit bleibt Treiber, }
+{ eine Bibliothek mit Anwendungsteil erkennt erst KindName gesondert. }
+{ IsApplication ist großzügig, damit auch Programme ohne klares Bit }
+{ als App gelten; ohne Attrs entscheidet allein der Typname. }
 function TGeosHeader.GeodeKind: string;
 begin
   Result := '';
@@ -494,6 +538,22 @@ begin
   Result := TrimTok(Creator);
 end;
 
+{ ParseHeader ist das Herz der Kopf-Lesung; geprüft an GeoWorks 1.28, }
+{ GeoWorks 2.01 deutsch und FreeGEOS. Mindestens C8h Bytes müssen da sein, }
+{ sonst ist es kein vollständiger Kopf und Valid bleibt falsch. }
+{ 2.x, Kopf 100h: Langname 04h-27h, Typ 28h, Flags 2Ah, Release 2Ch }
+{ (vier Wörter), Protokoll 34h (zwei Wörter), Token 38h plus ID 3Ch, }
+{ Ersteller 3Eh plus ID 42h, Notizen 44h-A7h, Copyright A8h-C7h, }
+{ Erstellt C8h als DOS-Datum/Zeit. GeodeAttrs stehen bei Programmen }
+{ (Typ 1) bei 100h, also direkt hinter dem eigentlichen Kopf. }
+{ 1.x, Kopf C8h: Typ 04h, Flags 06h, Release 08h, Protokoll 10h, }
+{ Token 14h plus ID 18h, Ersteller 1Ah plus ID 1Eh, Langname 20h-43h, }
+{ Notizen und Copyright wie 2.x bei 44h und A8h; ein Erstellt-Feld fehlt. }
+{ GeodeAttrs stehen bei 1.x-Programmen (Typ 0) bei E2h im Kopf. }
+{ Warum Langname per GeosText, Token per Latin? Langname darf Umlaute }
+{ enthalten, Token ist ein ASCII-Schlüssel und muss bytegenau bleiben. }
+{ Erst 2.x prüfen, dann 1.x: Die Signaturen schließen sich aus, }
+{ die Reihenfolge ist nur Lesbarkeit, kein Vorrang. }
 function ParseHeader(const D: TBytes): TGeosHeader;
 var
   i: Integer;
@@ -548,6 +608,17 @@ end;
 { ---------------------------------------------------------------------------
   VM files and the DB layer }
 
+{ VM-Dateien sind GEOS-Container aus Blöcken mit Handles; Dokumente, }
+{ Token-Datenbank und @DIRECTO.000 sind solche Dateien. }
+{ Direkt hinter dem GEOS-Kopf steht der VM-Kopf: bei 1.x ab C8h, bei 2.x ab 100h. }
+{ Dort: Signatur ADEB bei +0, Größe des Kopfblocks bei +2, }
+{ seine Dateiposition bei +4. Fehlt ADEB, ist es keine VM-Datei. }
+{ Entscheidend: Bei 2.x zählen alle gespeicherten Dateipositionen erst }
+{ nach dem 256-Byte-Kopf, darum Base 100h; bei 1.x zählen sie ab Dateianfang. }
+{ Der Kopfblock selbst beginnt mit FBh und enthält die Handle-Tabelle: }
+{ letztes Handle bei +8, Map-Block bei +14h, DB-Map bei +1Eh (nur 2.x). }
+{ 1.x hat kein eigenes DB-Map-Feld; dort ist der Map-Block zugleich DB-Map. }
+{ Ohne diese Unterscheidung läse man bei einer Generation falsche Blöcke. }
 constructor TVMFile.Create(const AData: TBytes);
 var
   gfh, hsize: Integer;
@@ -569,6 +640,11 @@ begin
   if V2 then DbMap := RdW(H, $1E) else DbMap := MapBlock;
 end;
 
+{ Jeder Handle-Eintrag im Kopfblock ist 12 Byte groß und beginnt ab 20h. }
+{ Darum sind gültige Handles 20h, 2Ch, 38h und so weiter (Schritt 12). }
+{ Im Eintrag: Signatur-Byte bei +2, Flags +3, UID +4, Größe +6, }
+{ Dateiposition +8 als Doppelwort. Info liest nur diese Felder, }
+{ damit IsUsed und Block dieselbe Deutung benutzen. }
 procedure TVMFile.Info(Hid: Integer; out Sig, Flags, Uid, Size: Integer; out Pos: LongWord);
 begin
   Sig := RdB(H, Hid + 2);
@@ -605,6 +681,14 @@ begin
   Result := Slice(D, Base + Int64(p), Base + Int64(p) + z);
 end;
 
+{ Die DB-Schicht liegt über VM: Eine Gruppe ist ein VM-Block, }
+{ ein Item darin ein Eintrag mit Offset-Angaben. }
+{ Schritt 1: Gruppenblock lesen, bei Item steht der Item-Block-Index (ibi), }
+{ bei Item+2 der Chunk-Offset darin. Schritt 2: Im Gruppenblock bei ibi+2 }
+{ steht das Handle des Item-Blocks. Schritt 3: Dort bei chunk steht der }
+{ Zeiger auf die Daten; davor bei ptr-2 ihre Länge plus 2, darum minus 2. }
+{ Zeiger 0 oder FFFFh heißt kein Eintrag und ergibt nil, kein Fehler. }
+{ So kommt man von Token-Tabelle zu Moniker-Liste zu einzelnem Moniker. }
 function TVMFile.DbItem(Group, Item: Integer): TBytes;
 var
   g, ib: TBytes;
@@ -632,6 +716,11 @@ end;
 { ---------------------------------------------------------------------------
   Monikers }
 
+{ Palette256 baut die Standard-256-Farben-Palette von GEOS nach: }
+{ 0-15 die 16 Grundfarben, 16-31 eine Graurampe von schwarz bis weiß, }
+{ 32-247 ein 6x6x6-Farbwürfel (216 Farben, Stufen 0,51,102,153,204,255). }
+{ Darüber gibt es keine Farbe; schwarz ist der ehrliche Ersatz. }
+{ Eine eigene Palette im Moniker geht dieser Standardpalette immer vor. }
 function Palette256(I: Integer): TRGB;
 const
   LV: array[0..5] of Byte = (0, 51, 102, 153, 204, 255);
@@ -659,6 +748,12 @@ begin
   end;
 end;
 
+{ DescribeEntryType zerlegt das Moniker-Typwort in lesbare Teile: }
+{ Bits 15-12 Größe (tiny, standard, large, huge), Bits 11-8 Stil }
+{ (Text, Text kurz, Grafiktext, Icon, Werkzeug), Bit 6 Grafik ja/nein, }
+{ Bits 5-4 Bildseitenverhältnis (VGA, EGA, CGA), Bits 3-0 Farbigkeit. }
+{ Ohne Bit 6 ist es ein Text-Moniker, dann zählt nur der Stil. }
+{ Unbekannte Werte werden als Zahl gezeigt statt falsch benannt. }
 function DescribeEntryType(T: Integer): string;
 const
   SIZES: array[0..3] of string = ('tiny', 'standard', 'large', 'huge');
@@ -675,6 +770,12 @@ begin
   Result := SIZES[(T shr 12) and 3] + ', ' + c + ', ' + ASPECTS[(T shr 4) and 3];
 end;
 
+{ UnpackBits ist das PackBits-Verfahren der GEOS-Bitmaps: }
+{ Steuerbyte unter 128: die nächsten Steuerbyte+1 Bytes wörtlich kopieren. }
+{ Steuerbyte über 128: das nächste Byte 257-Steuerbyte mal wiederholen, }
+{ so werden große einfarbige Flächen eines Icons winzig gespeichert. }
+{ 128 selbst ist Füllung ohne Ausgabe. Ziel ist immer genau Need Bytes, }
+{ vorher mit Nullen gefüllt, damit abgebrochene Daten nicht abstürzen. }
 function UnpackBits(const Src: TBytes; Start, Need: Integer): TBytes;
 var
   outLen, i, c, k, n: Integer;
@@ -713,6 +814,9 @@ begin
   end;
 end;
 
+{ RowByte und MaskByte adressieren eine Zeile der entpackten Pixeldaten: }
+{ Jede Zeile ist Masken-Bytes gefolgt von Daten-Bytes, darum der Versatz. }
+{ So muss kein Aufrufer das Zeilenlayout selbst nachrechnen. }
 function TMoniker.IsGraphic: Boolean;
 begin
   Result := HasBitmap;
@@ -728,6 +832,11 @@ begin
   Result := Pixels[Y * (MaskBytes + DataBytes) + I];
 end;
 
+{ Blank erkennt leere Platzhalter-Icons, damit sie nicht als bestes Icon gelten. }
+{ Mit Maske entscheidet die Maske: alles null heißt nichts sichtbar. }
+{ Mono ohne Maske: alles null heißt weiß und leer. }
+{ Bei Farbe ohne Maske gilt eine gleichmäßige Fläche als leer, }
+{ weil echte Icons nie aus einer einzigen Farbe bestehen. }
 function TMoniker.Blank: Boolean;
 var
   y, i, row: Integer;
@@ -773,6 +882,13 @@ begin
     Result := 'Text „' + Text + '“';
 end;
 
+{ FindBitmap sucht die Bitmap in einem Grafik-Moniker. Sie steht nicht }
+{ an fester Stelle, weil davor ein GString-Kopf variabler Länge liegt. }
+{ Gesucht wird ein Kopf mit Breite bei +3, Höhe bei +5 passend zum Moniker, }
+{ Kompression bei +7 nur 0 oder 1, Typ bei +8 ohne Bit 20h und Format unter 4. }
+{ Erst diese Mehrfach-Prüfung macht einen Zufallstreffer unwahrscheinlich. }
+{ Gesucht wird nur in den ersten 64 Bytes; weiter hinten wäre es kein Kopf. }
+{ Rückgabe Off zeigt auf Breite/Höhe, also drei Bytes nach dem Fundanfang. }
 function FindBitmap(const M: TBytes; W, H: Integer; out Off: Integer): Boolean;
 var
   o, last: Integer;
@@ -795,6 +911,23 @@ begin
   end;
 end;
 
+{ ParseMoniker deutet einen Moniker: Byte 0 Typ, Wort 1 Breite, Wort 3 Höhe. }
+{ Bit 40h im Typ trennt Grafik von Text. Text-Moniker tragen den Namen, }
+{ z. B. den App-Namen in der Icon-Liste; 1.x Text ab Byte 6 (mit Höhe }
+{ und Merkzeichen), 2.x ab Byte 4 (ohne Höhe), darum der Versionsunterschied. }
+{ Bei Grafik liefert FindBitmap den Bitmap-Kopf: Breite +0, Höhe +2, }
+{ Kompression +4, Bitmap-Typ +5. Dessen untere drei Bits sind das Format: }
+{ 0 mono, 1 16 Farben, 2 256 Farben, 3 24 Bit; Bit 10h heißt Maske davor. }
+{ Bit 08h heißt komplexe Bitmap (CBitmap): Daten-Offset bei +12, }
+{ Paletten-Offset bei +14, beide relativ zum Bitmap-Kopf; Bit 40h plus }
+{ Paletten-Offset ungleich null heißt eigene Palette mit Anzahl-Wort }
+{ und je drei Bytes Rot, Grün, Blau, höchstens 256 Einträge. }
+{ Zeilenbreite folgt aus Format: mono und Maske 1 Bit je Pixel, }
+{ 16 Farben ein halbes Byte, 256 Farben ein Byte, 24 Bit drei Bytes, }
+{ jeweils auf ganze Bytes aufgerundet. Need ist Zeile mal Höhe. }
+{ Kompression 1 geht durch UnpackBits, sonst werden die Bytes kopiert; }
+{ fehlende Bytes bleiben null, damit ein kaputtes Icon nicht alles stoppt. }
+{ HasBitmap wird erst ganz am Ende gesetzt: halb gedeutet ist kein Icon. }
 function ParseMoniker(EntryType: Integer; const M: TBytes; Version: Integer): TMoniker;
 var
   off, bw, bh, comp, btype, dataOff, palOff, n, p, i, row, payloadOff, need: Integer;
@@ -870,6 +1003,15 @@ begin
   Result.HasBitmap := True;
 end;
 
+{ MonikerRGBA macht aus den gepackten Pixeln ein RGBA-Bild für PNG/ICO }
+{ und die Anzeige: vier Bytes je Pixel, zeilenweise von oben links. }
+{ Die Maske entscheidet über Sichtbarkeit: Bit 1 undurchsichtig, 0 durchsichtig, }
+{ Bitreihenfolge von links, also Schieben um 7 minus x mod 8. }
+{ Mono: gesetztes Bit schwarz, sonst weiß; ohne Maske bleibt alles sichtbar. }
+{ 16 Farben: zwei Pixel je Byte, linkes Pixel im hohen Halbbyte. }
+{ 256 Farben: ein Palettenindex je Pixel, eigene Palette vor Standard. }
+{ 24 Bit: Rot, Grün, Blau direkt hintereinander, keine Palette nötig. }
+{ Alpha ist nur 255 oder 0, weil GEOS-Masken keine Halbtransparenz kennen. }
 function MonikerRGBA(Mon: TMoniker; out W, H: Integer): TBytes;
 var
   x, y, i, v, opaque, bit: Integer;
@@ -959,6 +1101,14 @@ begin
   Result := any;
 end;
 
+{ BestIcon wählt die anzuzeigende Variante aus dem Satz. }
+{ Leere Platzhalter fallen heraus, außer alle sind leer; dann bleibt }
+{ lieber ein leeres Icon als gar keines in der Liste. }
+{ Bewertung: Wunschgröße zuerst (Prefer-Reihenfolge), dann VGA vor EGA }
+{ vor CGA (Bits 5-4), Farbe vor Mono. Kleinere Punktzahl gewinnt. }
+{ Streng kleiner beim Vergleich behält bei Gleichstand den ersten Treffer, }
+{ genau wie die stabile Sortierung im Python-Original. }
+{ Standard-Wunsch ist standard, large, tiny, huge (1,2,0,3). }
 function TIconSet.BestIcon(const Prefer: array of Integer): TMoniker;
 var
   m: TMoniker;
@@ -997,6 +1147,13 @@ end;
 { ---------------------------------------------------------------------------
   token database }
 
+{ Die Token-Datenbank ordnet jedem Token seine Icon-Varianten zu; }
+{ sie ist der Rückfall, wenn App oder erzeugende App kein Icon liefern. }
+{ Datei ist SYSTEM TOKEN.DB bei 1.x bzw. PRIVDATA TOKEN_DA.000 bei 2.x. }
+{ Zuerst werden alle belegten VM-Handles markiert (Schritt 12 ab 20h), }
+{ damit TryEntry später Gruppen-Handles gegen echte Blöcke prüfen kann. }
+{ Das Feld ist 65536 groß, weil ein Handle ein Wort ist; direkter Zugriff }
+{ ist hier einfacher und schneller als eine Suche in einer Liste. }
 constructor TTokenDB.Create(const APath: string);
 var
   hid: Integer;
@@ -1022,6 +1179,11 @@ begin
   inherited Destroy;
 end;
 
+{ Eine Moniker-Liste ist ein DB-Item aus 6-Byte-Einträgen: }
+{ Typwort bei +0, Gruppe bei +2, Item bei +4 des eigentlichen Monikers. }
+{ Länge muss durch 6 teilbar sein, sonst ist es keine solche Liste. }
+{ Jeder Eintrag wird sofort zum Moniker gedeutet, mit DB-Version, }
+{ weil Text-Moniker in 1.x und 2.x verschieden aufgebaut sind. }
 function TTokenDB.MonikerList(Group, Item: Integer; L: TMonikerList): Boolean;
 var
   ml: TBytes;
@@ -1038,6 +1200,13 @@ begin
   Result := True;
 end;
 
+{ TryEntry prüft einen möglichen Token-Tabelleneintrag an einer Stelle: }
+{ vier druckbare Token-Zeichen, Hersteller-ID bei +4, Gruppe bei +6, }
+{ Item bei +8. Gruppe muss ein belegtes VM-Handle sein, Item mindestens }
+{ 0Eh und gerade; so fallen Lücken und Zufallsbytes heraus. }
+{ Entscheidend ist der letzte Test: Die Moniker-Liste muss sich wirklich }
+{ lesen lassen und darf nicht leer sein. Erst dann gilt der Eintrag. }
+{ Bei Misserfolg wird der halb gebaute Eintrag freigegeben, nichts bleibt liegen. }
 function TTokenDB.TryEntry(const Data: TBytes; Off: Integer): TTokenEntry;
 var
   manuf, group, item: Integer;
@@ -1077,6 +1246,14 @@ begin
   Result := nil;
 end;
 
+{ Load liest die Token-Tabelle aus dem DB-Map-Item. }
+{ 2.x: reine Folge von 24-Byte-Einträgen, der erste Platz ist ungenutzt, }
+{ aber TryEntry sortiert ihn wie jeden ungültigen Eintrag aus. }
+{ 1.x: 10 Byte Kopf, dann 26-Byte-Einträge mit noch ungeklärten Lücken; }
+{ darum wird geprüft gesucht: Treffer springt 26 weiter, sonst 2 Byte. }
+{ Der 2-Byte-Schritt hält die Wortausrichtung und findet jeden Anfang. }
+{ Add behält den ersten Eintrag je Token plus ID und verwirft Doppel. }
+{ So wurde die Zuordnung Token zu Icon gelöst, die lange offen war. }
 procedure TTokenDB.Load;
 var
   data: TBytes;
@@ -1158,6 +1335,8 @@ end;
 { ---------------------------------------------------------------------------
   icons stored inside applications (geodes) }
 
+{ Icons in Apps: Eine Geode besteht aus Ressourcen, manche davon sind }
+{ LMEM-Bereiche mit Chunks; eine Icon-Liste ist ein solcher Chunk. }
 type
   TChunk = record
     Handle: Integer;
@@ -1165,6 +1344,14 @@ type
   end;
   TChunks = array of TChunk;
 
+{ LMemChunks zerlegt eine Ressource in ihre Chunks: Bei +2 steht der }
+{ Offset der Handle-Tabelle, bei +10 die Anzahl ihrer Einträge. }
+{ Jeder Eintrag ist ein Wort: der Zeiger auf die Chunk-Daten; davor bei }
+{ Zeiger-2 steht die Länge plus 2. Handle ist die Stelle in der Tabelle }
+{ selbst (Offset plus 2 mal Index), so verweisen andere Chunks darauf. }
+{ Zeiger 0, FFFFh, zu klein oder außerhalb heißt leerer Chunk, übersprungen. }
+{ Grenzen wie mindestens 10h Tabellen-Offset und höchstens 4000 Einträge }
+{ schützen vor Ressourcen, die gar kein LMEM sind, aber so aussehen. }
 function LMemChunks(const R: TBytes): TChunks;
 var
   off, n, i, h, p, size, cnt: Integer;
@@ -1208,6 +1395,17 @@ end;
 type
   TResArray = array of TBytes;
 
+{ 2.x-Geode-Kopf ab 100h: Ressourcenzahl 108h, Importe 10Ah, Exporte 10Ch, }
+{ App-Chunk 114h, App-Ressource 116h. Danach Bibliotheksliste ab 158h }
+{ mit 14 Byte je Import und Exportliste mit 4 Byte je Export; }
+{ erst dahinter beginnt die Ressourcentabelle, darum diese Rechnung. }
+{ 1.x-Geode-Kopf ab C0h: Exporte +52h, Importe +54h, Ressourcen +58h, }
+{ App-Chunk +1Ch, App-Ressource +1Eh, Listen ab +60h, gleiche Satzgrößen. }
+{ Ressourcentabelle: erst alle Größen als Wörter, dann alle Positionen }
+{ als Doppelwörter; Position zählt bei 2.x ab 100h, bei 1.x ab Anfang. }
+{ Mehr als 1000 Ressourcen oder Tabelle außerhalb heißt keine Geode; }
+{ dann werden auch App-Chunk und App-Ressource auf unbekannt gesetzt. }
+{ Jeder Fehler ergibt leer statt Teil-Ergebnissen, die falsch wirken. }
 function GetResources(const D: TBytes; out AppChunk, AppRes: Integer): TResArray;
 var
   nres, nimp, nexp, tab, base, h, i: Integer;
@@ -1254,6 +1452,18 @@ begin
   end;
 end;
 
+{ GeodeIconLists findet jede Icon-Liste in der App, ohne schon zu deuten, }
+{ welche zur App und welche zu Dokumenten gehört; das macht Classify. }
+{ Zuerst alle Ressourcen in Chunks zerlegen; kaputte Ressourcen bleiben leer. }
+{ Ein Chunk ist nur dann eine Liste, wenn seine Länge durch 6 teilbar ist }
+{ und jedes Typwort Bit 80h trägt; das trennt Listen von Zufallsdaten. }
+{ Jeder 6-Byte-Eintrag: Typ +0, Moniker-Chunk +2, Moniker-Ressource +4. }
+{ Ressource 4000h heißt dieselbe Ressource, sonst zählen die unteren }
+{ 12 Bits als Ressourcennummer. Ziel-Chunk muss existieren, sonst fällt }
+{ die ganze Liste; eine halbe Liste wäre ein falsches Icon. }
+{ Mindestens ein Moniker muss Grafik oder Text sein, sonst ist es Müll. }
+{ InAppObject merkt, ob die Liste in der App-Objekt-Ressource liegt; }
+{ das ist später das stärkste Zeichen für das App-Icon. }
 function GeodeIconLists(const D: TBytes): TGeodeIconListList;
 var
   appChunk, appRes, version, ri, k, i, t, mchunk, mres, target: Integer;
@@ -1317,6 +1527,17 @@ begin
     end;
 end;
 
+{ GeodeDocumentTokens liest, welche Dokumentarten eine App anlegt; }
+{ die App meldet sie in den Daten ihres Dokument-Controllers. }
+{ 2.x-Muster: 04 C0 00 02 00 00 00 00 00 plus Token, bei manchen Apps }
+{ zusätzlich 07 6C 0A 00 plus Token. Token ist vier Zeichen plus ID-Wort. }
+{ 1.x-Muster: 18 E7 plus Dokument-Token plus App-Token; nur wenn das }
+{ App-Token mit dem Kopf-Token bei 14h übereinstimmt, ist es echt, }
+{ sonst wären Zufallsbytes in Code oder Daten falsche Dokumentarten. }
+{ AddTok nimmt nur druckbare Tokens und jedes Paar nur einmal, }
+{ in Fundreihenfolge, weil diese Reihenfolge zur Icon-Zuordnung gehört. }
+{ Nach einem Treffer geht es hinter dem ganzen Satz weiter, }
+{ damit dieselben Bytes nicht noch einmal als Anfang zählen. }
 function GeodeDocumentTokens(const D: TBytes): TTokenRefs;
 const
   PRE_A: array[0..8] of Byte = ($04, $C0, $00, $02, $00, $00, $00, $00, $00);
@@ -1433,6 +1654,20 @@ begin
         end;
 end;
 
+{ ClassifyGeodeIcons sortiert alle Listen einer App in App-Icon, }
+{ Dokument-Icons und Rest. Besitz aller Listen geht ans Ergebnis über, }
+{ damit nichts doppelt freigegeben wird oder verloren geht. }
+{ Werkzeug-Listen und Listen ohne Grafik scheiden zuerst aus. }
+{ App-Icon-Wahl in drei Stufen: in App-Objekt-Ressource mit Namen, }
+{ dann dort ohne Namen, dann irgendeine Liste mit Namen. }
+{ Der Name ist das Zeichen, weil nur die App-Liste den App-Namen trägt. }
+{ Dokument-Kandidaten sind der Rest ohne Namen, aber mit Icon-Größen; }
+{ sie werden stabil nach DimCount absteigend sortiert, beste zuerst. }
+{ Dann werden sie der Reihe nach den gemeldeten Dokument-Tokens zugeordnet, }
+{ höchstens so viele, wie es Tokens und Kandidaten gibt. }
+{ Alles Übrige bleibt Others und wird in der Galerie trotzdem gezeigt. }
+{ Reihenfolge der Icon-Herkunft insgesamt: App selbst, erzeugende App, }
+{ Token-Datenbank, zuletzt Standard-Icon; hier entsteht Stufe eins und zwei. }
 function ClassifyGeodeIcons(const D: TBytes): TGeodeIcons;
 var
   lists: TGeodeIconListList;
@@ -1511,6 +1746,9 @@ end;
 { ---------------------------------------------------------------------------
   application details }
 
+{ AttrText übersetzt die GeodeAttrs-Bits in Worte: 8000h Prozess, }
+{ 4000h Bibliothek, 2000h Treiber, 1000h hält Datei offen, 0800h System, }
+{ 0400h mehrfach startbar, 0200h Anwendung. Kein Bit ergibt einen Strich. }
 function TGeodeInfo.AttrText: string;
 const
   BITS: array[0..6] of Integer = ($8000, $4000, $2000, $1000, $0800, $0400, $0200);
@@ -1542,6 +1780,16 @@ begin
   if Result = '' then Result := '–';
 end;
 
+{ GeodeInfo sammelt die App-Details für die Detailansicht. }
+{ 2.x: Attrs 100h, Zahlen 108h-10Ch, interner Name 12Ch-133h, }
+{ Erweiterung 134h-137h, Bibliotheksliste ab 158h. }
+{ 1.x-Kopf ab C0h: Attrs +22h, Name +34h, Erweiterung +3Ch, }
+{ Exporte +52h, Importe +54h, Ressourcen +58h, Liste ab +60h. }
+{ Jeder Import-Satz ist 14 Byte: Name 8 Byte, dann Haupt- und }
+{ Neben-Protokoll als Wörter bei +10 und +12; dazwischen bleibt ein Wort frei. }
+{ Höchstens 64 Bibliotheken werden gezeigt, mehr wäre ein Lesefehler. }
+{ Bei jedem Fehler ist das Ergebnis ungültig statt halb gefüllt. }
+{ Dokument-Tokens kommen aus GeodeDocumentTokens, nicht aus dem Kopf. }
 function GeodeInfo(const D: TBytes): TGeodeInfo;
 var
   nres, nimp, nexp, attrs, libStart, h, i, p, cnt: Integer;
@@ -1592,6 +1840,12 @@ end;
 { ---------------------------------------------------------------------------
   folder files of GEOS 2.x / FreeGEOS }
 
+{ Standardpfade sind GEOS-Nummern für feste Ordner der Installation: }
+{ 01h Hauptordner, 03h WORLD, 05h DOCUMENT, 07h SYSTEM und so weiter, }
+{ immer ungerade Nummern in Zweierschritten. Verknüpfungen speichern }
+{ diese Nummer statt eines absoluten Pfades und bleiben so gültig, }
+{ wenn die Installation woanders liegt. Unbekannt ergibt das Nullzeichen, }
+{ damit Aufrufer es von leer (Hauptordner) unterscheiden können. }
 function StandardPathDir(SP: Integer): string;
 begin
   case SP of
@@ -1678,6 +1932,18 @@ begin
   end;
 end;
 
+{ ParseDirName liest @DIRNAME.000, nur 2.x: GeoWorks 1.x kennt keine }
+{ langen Ordnernamen. Der GEOS-Kopf trägt Langname und Token des Ordners, }
+{ z. B. ein eigenes Ordner-Icon; danach ab 100h die Verknüpfungen. }
+{ Jeder Satz beginnt mit LN00 und ist 71h Byte Kopf plus drei Teile: }
+{ Längen bei +6Bh, +6Dh, +6Fh für Daten-, Pfad- und Zusatzteil. }
+{ Im Kopf wie im Dateikopf: Langname +04h, Release +2Ch, Protokoll +34h, }
+{ Token +38h, Ersteller +3Eh, Typ +28h; dazu Attribute +54h und }
+{ Ziel-ID +57h als Doppelwort. Der Pfad steht im zweiten Teil. }
+{ Beginnt der Datenteil mit Nullbyte, folgt bei +1 die Standardpfad-Nummer; }
+{ sonst ist es ein Laufwerksziel wie A:\. mit Laufwerksbuchstaben. }
+{ Nächster Satz steht hinter Kopf plus allen drei Teilen; fehlt LN00, }
+{ ist die Liste zu Ende. Ein Lesefehler verwirft alles statt Halbwissen. }
 function ParseDirName(const D: TBytes): TDirName;
 var
   h: TGeosHeader;
@@ -1737,6 +2003,9 @@ begin
   end;
 end;
 
+{ Ratio deutet Fensterangaben von GeoManager: Ohne Bit 8000h sind es Punkte. }
+{ Mit Bit ist es ein Anteil des Bildschirms: Bits 13-10 ganzer Teil, }
+{ untere 10 Bits Bruchteil in 1024steln, angezeigt als Prozent. }
 function Ratio(V: Integer): string;
 var
   val: Double;
@@ -1781,6 +2050,18 @@ begin
   Result := ((V and $8000 <> 0) and (V and $4000 = 0) and (((V shr 10) and 15) <= 1)) or (V < $1000);
 end;
 
+{ ParseDirInfo liest @DIRECTO.000, die VM-Datei von GeoManager (DirInfo). }
+{ Der Map-Block trägt die Fensterdaten: Protokoll +10h, Zeiger auf das }
+{ Positions-Array +11h, Fenstergröße +13h und +15h, Position +17h und +19h, }
+{ Ansicht +1Bh, Sortierung +1Ch, Attribute +1Dh, Dateitypen +1Eh, je ein Byte. }
+{ Beim Array-Zeiger steht davor die Länge plus 2, wie bei DB-Items. }
+{ Array-Kopf: Anzahl +0, Satzgröße +2, Kopfzeilengröße +6 wenn vorhanden, }
+{ sonst 8. Jeder Satz: X +0, Y +2 vorzeichenbehaftet, Flags +4, FileID +5. }
+{ FileID ist der Hash des DOS-Pfades und ordnet Position zu Datei zu. }
+{ WindowValid verlangt alle Koordinaten plausibel und Ansicht/Typen als }
+{ genau eine der Stufen 1,2,4,8; sonst gelten die Angaben als nicht gespeichert. }
+{ Ansicht, Sortierung, Typen und Attribute sind Bitlisten für die Anzeige. }
+{ Die VM-Datei wird nach dem Map-Block sofort freigegeben, die Bytes bleiben. }
 function ParseDirInfo(const D: TBytes): TDirInfo;
 var
   vm: TVMFile;
@@ -1846,6 +2127,10 @@ begin
 end;
 
 { DOS names inside GEOS are code page 437; characters outside it -> '?' }
+{ DOS-Namen stehen in GEOS in Codepage 437; für den FileID-Hash müssen }
+{ die Namen exakt in diese Bytes zurück, Umlaute inklusive. }
+{ Zeichen außerhalb der Codepage werden Fragezeichen, wie unter DOS. }
+{ CP437_HIGH ist die Rückwärtstabelle für Bytes ab 128. }
 function ToCP437(const S: string): RawByteString;
 var
   u: UnicodeString;
@@ -1867,6 +2152,10 @@ begin
   end;
 end;
 
+{ Der FileID-Hash ist einfach: id gleich id mal 33 plus Zeichen, }
+{ über den DOS-Pfad, Backslash ausgenommen, alles modulo 2 hoch 32. }
+{ Startwert ist der unbekannte Ordner-Anteil, den MatchPositions sucht. }
+{ QWord verhindert, dass die Multiplikation vor dem Maskieren überläuft. }
 function FileIdHashRaw(const S: RawByteString; Start: LongWord): LongWord;
 var
   i: Integer;
@@ -1884,6 +2173,10 @@ begin
   Result := FileIdHashRaw(ToCP437(Text), Start);
 end;
 
+{ InvMod32 berechnet die Umkehrung einer ungeraden Zahl modulo 2 hoch 32 }
+{ mit Newton-Schritten; jede Runde verdoppelt die richtigen Bits, }
+{ fünf Runden reichen für 32 Bit. Damit lässt sich der Hash rückwärts }
+{ rechnen, statt alle möglichen Ordnerpfade durchzuprobieren. }
 function InvMod32(A: LongWord): LongWord;
 var
   x: QWord;
@@ -1906,6 +2199,21 @@ begin
   Result := LongWord(r);
 end;
 
+{ MatchPositions ordnet gespeicherte Symbol-Positionen den Dateien zu. }
+{ Problem: Die FileID enthält den ganzen DOS-Pfad im Emulator, }
+{ der Ordner-Anteil ist hier unbekannt, nur die Dateinamen sind bekannt. }
+{ Hash eines Namens mit Startwert s ist s mal 33 hoch Länge plus Namens-Hash. }
+{ Also ist s gleich FileID minus Namens-Hash, mal Umkehrung von 33 hoch Länge. }
+{ Jede Position mit jedem Namen ergibt einen Kandidaten für s; }
+{ der richtige Ordner-Anteil taucht bei vielen Dateien immer wieder auf, }
+{ falsche Paare streuen. Darum gewinnt der häufigste Kandidat. }
+{ Bei nur einem Treffer und mehreren Positionen wird nichts zugeordnet, }
+{ weil ein einzelner Zufallstreffer keine Zuordnung beweist. }
+{ Danach wird vorwärts geprüft: Nur Namen, deren Hash mit dem gewählten }
+{ Startwert exakt die FileID ergibt, bekommen die Position. }
+{ Namen werden vorher groß und in Codepage 437 gebracht, wie unter DOS. }
+{ Gleicher Name zweimal: Der letzte Wert gewinnt, wie im Python-Dict. }
+{ Geprüft an Ensemble 4.13: 70 von 72 Positionen richtig zugeordnet. }
 function MatchPositions(const Positions: TIconPositions; const DosNames: array of string): TNamedPositions;
 type
   TCand = record
@@ -1989,6 +2297,12 @@ end;
 { ---------------------------------------------------------------------------
   search }
 
+{ NewQuery setzt die Vorgabe: Hersteller-ID -1 heißt beliebig, Art alle. }
+{ Matches prüft alle gesetzten Felder; leere Felder schränken nichts ein. }
+{ Text sucht als Teilwort in Langname oder DOS-Name, ohne Groß-/Kleinschreibung. }
+{ Token und Ersteller müssen exakt passen, Hersteller-ID darf auf Token }
+{ oder Ersteller passen. Art nutzt Typname und GeodeKind gemeinsam, }
+{ damit Anwendungen auch Programme ohne Anwendungsbit einschließt. }
 function NewQuery: TSearchQuery;
 begin
   Result := Default(TSearchQuery);
@@ -2029,6 +2343,17 @@ begin
   if a < b then Result := -1 else if a > b then Result := 1 else Result := 0;
 end;
 
+{ SearchFiles durchsucht eine Installation oder einen Ordner mit Unterordnern. }
+{ Gelesen werden nur die Dateiköpfe, darum ist auch eine ganze }
+{ GeoWorks-Installation schnell durchsucht; die Oberfläche läuft im Hintergrund. }
+{ Je Ordner erst Dateien, dann Unterordner, beide alphabetisch sortiert, }
+{ damit Trefferreihenfolge stabil und wiederholbar ist. }
+{ @DIRNAME.000 und @DIRECTO.000 sind Verwaltungsdateien, keine Treffer. }
+{ Stop wird vor jeder Datei gefragt, Fortschritt alle 200 Dateien gemeldet; }
+{ so bleibt Abbrechen reaktionsschnell, ohne die Anzeige zu fluten. }
+{ Ein Treffer muss gültigen Kopf haben und zur Abfrage passen; }
+{ OnHit bekommt Pfad und Kopf und entscheidet selbst über die Anzeige. }
+{ Punkt und Doppelpunkt werden übersprungen, sonst liefe die Suche endlos. }
 procedure SearchFiles(const Root: string; const Q: TSearchQuery; OnHit: TSearchHit; Stop: TSearchStop;
   Progress: TSearchProgress);
 var

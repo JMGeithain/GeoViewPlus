@@ -10,10 +10,18 @@
 
   Idea: GeoView by Rainer Bettsteller (RABE-Soft, 2000).
   Möllerjaner (c) 2026 Johannes Möller }
+// Gesamtablauf dieser Unit: Das Hauptfenster zeigt links die Eintraege eines
+// Ordners und rechts die Details der Auswahl. OpenPath ist der zentrale
+// Einstieg (Dialog, Pfadzeile, Drag&Drop, Startpfad), Refresh liest den
+// Ordner neu ein, ein Timer loest die Icons danach in kleinen Paketen auf,
+// damit das Fenster auch bei grossen Ordnern sofort bedienbar bleibt.
 unit mainform;
 
 {$mode objfpc}{$H+}
 
+// Im Interface steht nur, was andere Units brauchen: das Hauptfenster
+// selbst, die globale Fensterreferenz und der Startpfad von der
+// Kommandozeile. Alles andere bleibt private im Fenster.
 interface
 
 uses
@@ -21,12 +29,19 @@ uses
   LCLIntf, geoscore, gvpimages, gvpcontext, gvpexport, gvpforms;
 
 type
+  // Ein Eintrag der Icon-Galerie rechts unten: die Moniker-Variante, ihr
+  // fertig gerendertes Bitmap und das Rechteck, an dem sie gezeichnet wird.
+  // Das Rechteck wird beim Layout berechnet und beim Klicken wieder benutzt.
   TGalleryItem = record
     Mon: TMoniker;
     Bmp: TBitmap;
     R: TRect;
   end;
 
+  // Zustand des Fensters: FCtx kennt Installation, Token-Datenbank und den
+  // App-Index. FEntries haelt alle Eintraege des aktuellen Ordners (Ordner,
+  // Verknuepfungen, Dateien), FPending die davon noch ohne aufgeloestes
+  // Icon. FCurrent ist die Auswahl, deren Details rechts stehen.
   TMainForm = class(TForm)
   private
     FCtx: TGeosContext;
@@ -46,6 +61,12 @@ type
     FSortRev: Boolean;
     FDirInfo: TDirInfo;
     FCurrent: TEntry;
+    // Detailbereich rechts: grosses Icon mit Name und Icon-Herkunft oben,
+    // darunter die Feldtabelle (selbst gezeichnet, damit leere Felder
+    // verschwinden), Notizen und die Galerie aller Icon-Varianten.
+    // Detailanzeige: ShowDetail fuellt Felder und Buttons je nach Eintragsart
+    // (Ordner, Verknuepfung, GEOS-Datei, DOS-Datei), die Paint-Methoden
+    // zeichnen Icon, Feldtabelle und Galerie aus diesem vorbereiteten Zustand.
     // detail pane
     FIconBox: TPaintBox;
     FIconPanel: TPanel;
@@ -64,12 +85,17 @@ type
     FGallery: array of TGalleryItem;
     FSelMoniker: TMoniker;
     FBtnTok, FBtnCreator, FBtnApp: string;
+    // Die privaten Methoden gliedern sich in Aufbau (Menue, Oberflaeche,
+    // Detailbereich), Menue-Aktionen, Listenpflege und Detailanzeige.
+    // So bleibt jede Methode fuer einen klaren Schritt zustaendig.
     procedure BuildMenu;
     procedure BuildUI;
     procedure BuildDetail(AParent: TWinControl);
     function AddMenu(AParent: TMenuItem; const ACaption: string; Handler: TNotifyEvent;
       AShortcut: TShortCut = 0): TMenuItem;
     procedure MenuSep(AParent: TMenuItem);
+    // Menue-Aktionen sind bewusst duenne Huellen: Sie zeigen nur einen Dialog
+    // oder schalten einen Zustand um und rufen dann OpenPath bzw. Refresh.
     // menu actions
     procedure DoOpenFolder(Sender: TObject);
     procedure DoOpenFile(Sender: TObject);
@@ -87,6 +113,9 @@ type
     procedure DoAbout(Sender: TObject);
     procedure DoUp(Sender: TObject);
     procedure PathKey(Sender: TObject; var Key: Word; Shift: TShiftState);
+    // Listen-Ereignisse und die Icon-Aufloesung: Auswahl meldet sich hier,
+    // der Timer arbeitet FPending ab, ResolveEntry entscheidet je Eintrag,
+    // woher sein Icon kommt (App selbst, Ersteller-App, Token-DB, Standard).
     // list
     procedure ListSelect(Sender: TObject; Item: TListItem; Selected: Boolean);
     procedure ListDbl(Sender: TObject);
@@ -125,6 +154,8 @@ type
     procedure GalleryResize(Sender: TObject);
     procedure RightResize(Sender: TObject);
     procedure DoSaveIcon(Sender: TObject);
+  // Von aussen aufrufbar sind nur Erzeugen/Zerstoeren sowie OpenPath,
+  // Refresh und OpenSearch, z. B. fuer Startpfad und Suchfenster-Ruecksprung.
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -137,12 +168,18 @@ var
   MainWin: TMainForm;
   StartPath: string;
 
+// Ab hier die Umsetzung. LazUTF8/LazFileUtils werden gebraucht, weil
+// GEOS-Langnamen und Pfade UTF-8 sein koennen, DOS-Namen aber nicht.
 implementation
 
 uses
   LazUTF8, LazFileUtils, Math;
 
 const
+  // Die 17 Detailfelder in fester Reihenfolge. Die F_-Konstanten darunter
+  // sind die Indizes in FFieldVals, damit ShowDetail Felder mit Namen statt
+  // mit nackten Zahlen fuellt und nichts verrutscht, wenn sich etwas aendert.
+  // Leere Werte werden beim Zeichnen uebersprungen, nicht als Luecke gezeigt.
   FIELD_NAMES: array[0..16] of string = ('Pfad', 'DOS-Name', 'Datei-Typ', 'GEOS-Version', 'Token', 'Ersteller',
     'Release', 'Protokoll', 'Größe', 'Erstellt', 'Letzte Änderung', 'Copyright', 'Interner Name', 'Eigenschaften',
     'Bibliotheken', 'Dokumentarten', 'Erzeugt von');
@@ -151,10 +188,15 @@ const
   F_BY = 16;
   ICON_BG = $C0C0C0;
 
+  // Aktionsnummern der Detail-Buttons. Sie stehen im Tag des Buttons und
+  // werden erst nach dem Klick ausgewertet (siehe ButtonClick), weil die
+  // Aktion den Detailbereich neu aufbauen und den Button freigeben kann.
   ACT_SEARCH_DOCS = 1;
   ACT_GOTO_APP = 2;
   ACT_SIMILAR = 3;
 
+// Aenderungszeit einer Datei; False heisst: nicht ermittelbar. Dann bleibt
+// die Spalte leer, statt ein erfundenes Datum zu zeigen.
 function FileMTime(const APath: string; out T: TDateTime): Boolean;
 var
   age: LongInt;
@@ -164,6 +206,8 @@ begin
   if Result then T := FileDateToDateTime(age) else T := 0;
 end;
 
+// Ordner haben keine Dateigroesse, aber eine Aenderungszeit. Sie wird ueber
+// die Suche nach dem Ordner selbst geholt und gleich als Text geliefert.
 function DirMTime(const APath: string): string;
 var
   sr: TSearchRec;
@@ -179,6 +223,11 @@ end;
 { ---------------------------------------------------------------------------
   construction }
 
+// Aufbau in fester Reihenfolge: erst Kontext und Listen anlegen, dann
+// Menue und Oberflaeche bauen, dann Ereignisse verdrahten. Der Timer mit
+// 15 ms Takt loest spaeter Icons paketweise auf und meldet den Fortschritt
+// des App-Index, ohne die Oberflaeche zu blockieren. Ein Startpfad landet
+// nur im Pfadfeld; geoeffnet wird er erst beim ersten Anzeigen.
 constructor TMainForm.Create(AOwner: TComponent);
 begin
   inherited CreateNew(AOwner, 1);
@@ -206,6 +255,10 @@ begin
   if StartPath <> '' then FPathEdit.Text := StartPath;
 end;
 
+// Abbau in umgekehrter Reihenfolge und defensiv: erst ausstehende
+// Async-Aufrufe und den Index-Thread stoppen, Timer aus, dann Galerie-
+// Bitmaps, Eintraege und Kontext freigeben. So greift kein spaeter
+// ausgeloestes Ereignis mehr auf bereits freigegebene Objekte zu.
 destructor TMainForm.Destroy;
 begin
   Application.RemoveAsyncCalls(Self);
@@ -220,12 +273,17 @@ begin
   inherited Destroy;
 end;
 
+// Beim Schliessen den Timer sofort stoppen, damit er waehrend des Abbaus
+// keine Icons mehr aufloest; geschlossen werden darf immer.
 procedure TMainForm.FormCloseQuery(Sender: TObject; var CanClose: Boolean);
 begin
   FTimer.Enabled := False;
   CanClose := True;
 end;
 
+// Kleine Fabrik fuer Menuepunkte: erzeugt den Punkt, setzt Beschriftung,
+// Klickziel und Tastaturkuerzel und haengt ihn ans Elternmenue. Das haelt
+// BuildMenu als reine, gut lesbare Aufzaehlung der Menue-Struktur.
 function TMainForm.AddMenu(AParent: TMenuItem; const ACaption: string; Handler: TNotifyEvent;
   AShortcut: TShortCut): TMenuItem;
 begin
@@ -241,6 +299,10 @@ begin
   AddMenu(AParent, '-', nil);
 end;
 
+// Menues: Datei (Oeffnen, Token-DB, Export, Beenden), Ansicht (Filter und
+// Aktualisieren), Extras (Suche, Token-DB ansehen/exportieren, unter
+// Windows der Explorer-Eintrag) und Hilfe. Die beiden Ansicht-Schalter
+// werden in Feldern gemerkt, weil Refresh ihren Zustand abfragt.
 procedure TMainForm.BuildMenu;
 var
   mm: TMainMenu;
@@ -276,6 +338,10 @@ begin
   AddMenu(h, 'Über ' + APP_NAME + ' …', @DoAbout);
 end;
 
+// Oberflaeche ohne Formulardatei, alles im Code: oben die Leiste mit
+// Buttons und Pfadzeile, unten die Statuszeile, rechts der Detailbereich,
+// links die Dateiliste. Die Reihenfolge des Erzeugens ist wichtig, weil
+// sich alRight/alClient-Elemente in Erzeugungsreihenfolge anordnen.
 procedure TMainForm.BuildUI;
 var
   pnl: TPanel;
@@ -326,6 +392,9 @@ begin
   FPathEdit.BorderSpacing.Top := 8;
   FPathEdit.OnKeyDown := @PathKey;
 
+  // Statuszeile vor dem Detailbereich anlegen, damit sie die volle Breite
+  // unten bekommt. Danach rechts der Detailbereich, dann der Splitter,
+  // zuletzt die Liste als alClient, die den restlichen Platz fuellt.
   FStatus := TStatusBar.Create(Self);
   FStatus.Parent := Self;
   FStatus.SimplePanel := True;
@@ -346,6 +415,9 @@ begin
   sp.Width := 8;
   sp.ResizeAnchor := akRight;
 
+  // Die Bildliste haelt die kleinen Listen-Icons in fester Zellgroesse.
+  // Die Spalten zeigen Langname, Typ, DOS-Name, Token, Ersteller, Groesse
+  // und Aenderungszeit; Groesse rechtsbuendig, wie man Zahlen liest.
   FImages := NewCellImageList(Self);
   FList := TListView.Create(Self);
   FList.Parent := Self;
@@ -371,6 +443,10 @@ begin
   ActiveControl := FList;
 end;
 
+// Detailbereich von oben nach unten: Kopf mit grossem Icon, Name,
+// Icon-Herkunft und Aktions-Buttons, dann Feldtabelle, Notizen und
+// Galerie. Die Top-Werte legen nur die Stapelreihenfolge der alTop-
+// Elemente fest; die echten Hoehen berechnen LayoutHead/LayoutFields.
 procedure TMainForm.BuildDetail(AParent: TWinControl);
 var
   head, hd, bar: TPanel;
@@ -431,6 +507,10 @@ begin
   FButtons.Height := 30;
   FButtons.BorderSpacing.Top := 6;
 
+  // Feldtabelle und Galerie sind PaintBoxen statt vieler Labels: Nur so
+  // lassen sich leere Felder auslassen, Werte umbrechen und die Galerie
+  // als Raster mit Auswahlrahmen zeichnen. Notizen bleiben ein Memo,
+  // damit man sie markieren und kopieren kann, aber schreibgeschuetzt.
   FFieldsBox := TPaintBox.Create(Self);
   FFieldsBox.Parent := AParent;
   FFieldsBox.Align := alTop;
@@ -498,6 +578,9 @@ begin
   AParent.OnResize := @RightResize;
 end;
 
+// Erstes Anzeigen: erst jetzt ist die echte Fensterbreite bekannt, also
+// Detailbereich auf 42 Prozent setzen und einen Startpfad oeffnen.
+// OnShow wird geloescht, damit das nur ein einziges Mal passiert.
 procedure TMainForm.FormShowFirst(Sender: TObject);
 var
   s: string;
@@ -511,6 +594,9 @@ end;
 { ---------------------------------------------------------------------------
   navigation }
 
+// Navigation: Ordner- und Datei-Dialog starten im aktuellen Ordner und
+// geben das Ergebnis nur an OpenPath weiter. Auch eine einzelne Datei
+// ist erlaubt; OpenPath oeffnet dann ihren Ordner und waehlt sie aus.
 procedure TMainForm.DoOpenFolder(Sender: TObject);
 var
   d: TSelectDirectoryDialog;
@@ -525,6 +611,8 @@ begin
   end;
 end;
 
+// Der Datei-Filter nennt die typischen GEOS-Endungen, laesst aber alle
+// Dateien zu, weil GEOS-Dateien auch andere Endungen haben koennen.
 procedure TMainForm.DoOpenFile(Sender: TObject);
 var
   d: TOpenDialog;
@@ -540,6 +628,10 @@ begin
   end;
 end;
 
+// Token-Datenbank von Hand waehlen, z. B. wenn keine Installation erkannt
+// wurde. Vorher die Liste leeren, weil Icons aus der alten Datenbank
+// sonst stehen blieben; danach Refresh, damit alles neu aufgeloest wird.
+// Eine unlesbare Datei wird gemeldet statt still ignoriert.
 procedure TMainForm.DoTokenDB(Sender: TObject);
 var
   d: TOpenDialog;
@@ -561,6 +653,9 @@ begin
   end;
 end;
 
+// Eine Ebene hoeher. Der bisherige Ordner wird als Auswahl mitgegeben,
+// damit man nach dem Hochgehen sieht, wo man herkam. Am Wurzelordner
+// passiert nichts, statt einen ungueltigen Pfad zu oeffnen.
 procedure TMainForm.DoUp(Sender: TObject);
 var
   par: string;
@@ -579,6 +674,10 @@ begin
   end;
 end;
 
+// Doppelklick (und Eingabetaste) oeffnet Ordner und Verknuepfungsziele.
+// Liegt das Ziel ausserhalb der Installation, etwa auf einem Emulator-
+// Laufwerk, gibt es eine Erklaerung statt eines stillen Nichtstuns.
+// Dateien werden hier nicht gestartet, das Programm ist ein Betrachter.
 procedure TMainForm.ListDbl(Sender: TObject);
 var
   e: TEntry;
@@ -587,6 +686,9 @@ begin
   if FList.Selected = nil then Exit;
   e := TEntry(FList.Selected.Data);
   if e.IsDir then OpenPath(e.Path)
+  // Verknuepfung: Werte kommen aus dem Link-Datensatz, nicht aus einer
+  // Datei. Das Ziel wird in den Notizen erklaert, samt lokalem Pfad,
+  // wenn es innerhalb der Installation liegt.
   else if e.HasLink then
   begin
     target := FCtx.LinkTarget(e.Link);
@@ -611,6 +713,8 @@ begin
   end;
 end;
 
+// Drag&Drop: Nur der erste abgelegte Pfad wird geoeffnet, Ordner wie
+// Datei; der Rest wird bewusst ignoriert, statt Fenster zu stapeln.
 procedure TMainForm.FormDrop(Sender: TObject; const FileNames: array of string);
 begin
   if Length(FileNames) > 0 then OpenPath(FileNames[0]);
@@ -627,6 +731,11 @@ begin
   Result := FFolder;
 end;
 
+// Zentraler Einstieg fuer jeden Pfadwechsel. Schritte: Anfuehrungszeichen
+// aus eingefuegten Pfaden entfernen, relativ in absolut wandeln, bei einer
+// Datei deren Ordner oeffnen und die Datei auswaehlen, fehlende Ordner
+// melden. Dann alte Liste leeren, Ordner merken, Installation erkennen
+// und den App-Index im Hintergrund starten, waehrend Refresh schon zeigt.
 procedure TMainForm.OpenPath(const APath: string; const Select: string);
 var
   p, sel: string;
@@ -658,6 +767,10 @@ begin
   Refresh(sel);
 end;
 
+// Der App-Index ist fertig: Dokumente, deren Icon bisher nur aus der
+// Token-DB oder als Standard kam, werden erneut in die Warteschlange
+// gestellt, weil jetzt die erstellende App gefunden sein kann. Icons aus
+// der Datei selbst bleiben, sie sind schon die beste Quelle.
 procedure TMainForm.IndexDone(Sender: TObject);
 var
   e: TEntry;
@@ -678,6 +791,10 @@ end;
 { ---------------------------------------------------------------------------
   listing }
 
+// Alles zum alten Ordner verwerfen: Auswahl, Listenzeilen, Bildliste,
+// Warteschlange, Galerie und die Eintraege selbst (die Liste besitzt sie
+// und gibt sie frei). Wichtig vor jedem Neuaufbau, damit keine Zeile auf
+// einen bereits freigegebenen Eintrag zeigt.
 procedure TMainForm.ClearList;
 begin
   FCurrent := nil;
@@ -693,6 +810,11 @@ begin
   Result := CompareStr(UTF8LowerCase(List[I1]), UTF8LowerCase(List[I2]));
 end;
 
+// Ordner neu einlesen, in drei Gruppen: Unterordner, Verknuepfungen aus
+// der @DIRNAME.000 dieses Ordners und Dateien. Jeder Eintrag bekommt
+// gleich seine Spaltentexte und kommt in die Icon-Warteschlange, damit
+// die Liste sofort steht und Icons danach eintreffen. Die Auswahl wird
+// nach Pfad wiederhergestellt, sonst der erste Eintrag gewaehlt.
 procedure TMainForm.Refresh(const Select: string);
 var
   sr: TSearchRec;
@@ -725,6 +847,9 @@ begin
     files.CustomSort(@CompareLowerStr);
     FCountGeos := 0;
     FCountDirs := dirs.Count;
+    // Ordner zuerst: Langname und Token stehen in der @DIRNAME.000 des
+    // Unterordners selbst. Erkannte GEOS-Installationen werden als solche
+    // beschriftet, damit man sieht, wo ein System beginnt.
     // folders
     for i := 0 to dirs.Count - 1 do
     begin
@@ -747,6 +872,9 @@ begin
       FEntries.Add(e);
       FPending.Add(e);
     end;
+    // Verknuepfungen stehen nur in der @DIRNAME.000 des aktuellen Ordners,
+    // nicht als echte Dateien. Sie bekommen einen kuenstlichen Pfad mit
+    // @link-Nummer, damit Auswahl und Wiederfinden wie bei Dateien laufen.
     // links stored in this folder's @DIRNAME.000
     cur := ReadDirName(FFolder);
     try
@@ -773,6 +901,9 @@ begin
     finally
       cur.Free;
     end;
+    // Die @DIRECTO.000 enthaelt die GeoManager-Fensterdaten mit den Icon-
+    // Positionen. Die Positionen werden ueber die DOS-Namen den Eintraegen
+    // zugeordnet und spaeter in den Details angezeigt.
     // GeoManager window info and icon positions (@DIRECTO.000)
     FDirInfo := ReadDirInfo(FFolder);
     mp := nil;
@@ -791,6 +922,10 @@ begin
           e.PosX := mp[k].X;
           e.PosY := mp[k].Y;
         end;
+    // Dateien: Verwaltungsdateien nur auf Wunsch zeigen, sonst wuerden sie
+    // jede Liste zumuellen. Der Dateikopf entscheidet, ob es eine GEOS-Datei
+    // ist; ohne Kopf und mit aktivem Filter faellt die Datei weg, sonst wird
+    // sie als DOS-Datei gezeigt. Spalten fuellen sich aus Kopf, Groesse, Zeit.
     // files
     for i := 0 to files.Count - 1 do
     begin
@@ -842,6 +977,9 @@ begin
     files.Free;
     allNames.Free;
   end;
+  // Auswahl bestimmen: gewuenschter Pfad, sonst erster Eintrag. Die alte
+  // Sortierung wird verworfen, weil ein neuer Ordner in der natuerlichen
+  // Reihenfolge (Ordner, Verknuepfungen, Dateien, je alphabetisch) startet.
   target := nil;
   for e in FEntries do
     if (Select <> '') and (CompareFilenames(e.Path, Select) = 0) then target := e;
@@ -852,6 +990,10 @@ begin
   FTimer.Enabled := True;
 end;
 
+// Eintraege in die ListView uebertragen. BeginUpdate/EndUpdate verhindert
+// Flackern und Zwischenzeichnungen. Jede Zeile merkt ihren Eintrag in
+// Data, der Eintrag umgekehrt seine Zeile, damit spaeter eintreffende
+// Icons und die Auswahl ohne Suche zugeordnet werden koennen.
 procedure TMainForm.FillListView(Select: TEntry);
 var
   e: TEntry;
@@ -890,6 +1032,9 @@ begin
   end;
 end;
 
+// Statuszeile als eine Zeile: Anzahl GEOS-Dateien und Ordner, erkannte
+// Installation mit Token-Datenbank (relativ, damit es kurz bleibt) und
+// entweder Index-Fortschritt oder Zahl der bekannten Apps.
 procedure TMainForm.UpdateStatus;
 var
   inst, db, apps: string;
@@ -906,6 +1051,10 @@ begin
   FStatus.SimpleText := Format('%d GEOS-Dateien · %d Ordner · %s · %s', [FCountGeos, FCountDirs, inst, apps]);
 end;
 
+// Timer-Takt: Index-Fortschritt melden und hoechstens 15 Icons aufloesen.
+// Die Begrenzung haelt das Fenster fluessig, weil Icon-Aufloesung Dateien
+// lesen und Bilder rendern muss. Ist nichts mehr offen, Timer aus,
+// damit er nicht leer weiterlaeuft.
 procedure TMainForm.TimerTick(Sender: TObject);
 begin
   if FCtx.IndexRunning then
@@ -917,6 +1066,11 @@ begin
   else if not FCtx.IndexRunning then FTimer.Enabled := False;
 end;
 
+// Icon eines Eintrags aufloesen, nach der Reihenfolge aus dem Dateikopf:
+// App selbst, erstellende App, Token-Datenbank, Standard. Ordner nehmen
+// ihr Token aus der eigenen @DIRNAME.000, Installationen ein eigenes
+// Symbol. Bleibt nichts, kommt ein eingebautes Symbol, und die Herkunft
+// wird ehrlich benannt, damit man sie rechts nachlesen kann.
 procedure TMainForm.ResolveEntry(E: TEntry);
 var
   own: TIconSet;
@@ -961,6 +1115,9 @@ begin
   E.Resolved := True;
 end;
 
+// Ein Paket aus der Warteschlange abarbeiten: aufloesen, als Zelle in die
+// Bildliste legen, Zeile aktualisieren. Ist es die aktuelle Auswahl,
+// auch den Detailbereich erneuern, damit grosses Icon und Galerie stimmen.
 procedure TMainForm.LoadIconsBatch(N: Integer);
 var
   k: Integer;
@@ -989,6 +1146,11 @@ begin
   while FPending.Count > 0 do LoadIconsBatch(50);
 end;
 
+// Spaltenklick sortiert. Ordner bleiben immer oben, auch absteigend,
+// weil man sonst die Navigation verliert. Sortiert wird stabil per
+// Insertion Sort auf einer Kopie, damit gleiche Werte ihre Reihenfolge
+// behalten; danach die Eintragsliste ohne Freigabe der Objekte umfuellen
+// und die Auswahl erhalten. Erneuter Klick kehrt die Richtung um.
 procedure TMainForm.ListColumnClick(Sender: TObject; Column: TListColumn);
 var
   col, i, j: Integer;
@@ -1058,6 +1220,8 @@ begin
   FillListView(sel);
 end;
 
+// Nur echte neue Auswahl loest ShowDetail aus; so gibt es keine doppelte
+// Detailanzeige, wenn FillListView die Auswahl selbst setzt.
 procedure TMainForm.ListSelect(Sender: TObject; Item: TListItem; Selected: Boolean);
 begin
   if Selected and (Item <> nil) and (TEntry(Item.Data) <> FCurrent) then
@@ -1070,6 +1234,9 @@ end;
 { ---------------------------------------------------------------------------
   detail pane }
 
+// Grosses Icon zentriert auf grauem Grund zeichnen. Grau ist der Grund,
+// auf dem GEOS-Icons gedacht sind, und macht helle wie dunkle Icons
+// gleichermassen sichtbar.
 procedure TMainForm.IconPaint(Sender: TObject);
 var
   c: TCanvas;
@@ -1081,6 +1248,10 @@ begin
     c.Draw((FIconBox.Width - FBigBmp.Width) div 2, (FIconBox.Height - FBigBmp.Height) div 2, FBigBmp);
 end;
 
+// Text auf eine Pixelbreite umbrechen, gemessen mit der echten Schrift.
+// Absaetze bleiben erhalten, Worte werden an Leerzeichen getrennt, und
+// ueberlange Worte wie Pfade notfalls zeichenweise gebrochen, damit
+// nichts abgeschnitten wird. Gebraucht fuer Kopf und Feldtabelle.
 function WrapLines(C: TCanvas; const S: string; W: Integer): TStringList;
 var
   para, words: TStringList;
@@ -1129,6 +1300,9 @@ begin
   end;
 end;
 
+// Kopfhoehe aus den umbrochenen Zeilen von Name und Herkunft plus
+// Buttons berechnen, mindestens aber Icon-Hoehe. Nur bei Aenderung
+// setzen, sonst wuerde das Layout sich selbst immer wieder anstossen.
 procedure TMainForm.LayoutHead;
 var
   w, h1, h2, hb, total: Integer;
@@ -1151,6 +1325,9 @@ begin
   if FHead.Height <> total then FHead.Height := total;
 end;
 
+// Feldtabelle vermessen: Beschriftungsspalte so breit wie das laengste
+// Feld, Werte daneben umbrochen. Die Gesamthoehe der gefuellten Felder
+// wird die Hoehe der PaintBox; leere Felder kosten keinen Platz.
 procedure TMainForm.LayoutFields;
 var
   i, y, lh, vw: Integer;
@@ -1177,6 +1354,9 @@ begin
   FFieldsBox.Invalidate;
 end;
 
+// Felder zeichnen: Beschriftung grau und rechtsbuendig an der Spalten-
+// kante, Wert links daneben, mehrzeilig. Gleiche Rechnung wie in
+// LayoutFields, damit Gemessenes und Gezeichnetes uebereinstimmen.
 procedure TMainForm.FieldsPaint(Sender: TObject);
 var
   i, k, y, lh, vw, tw: Integer;
@@ -1210,6 +1390,9 @@ begin
   LayoutFields;
 end;
 
+// Detail-Button anlegen. Left weit rechts sorgt dafuer, dass alLeft die
+// Buttons in Erzeugungsreihenfolge von links aneinanderreiht. Die Aktion
+// steht im Tag, die zugehoerigen Werte in den FBtn-Feldern.
 procedure TMainForm.AddButton(const ACaption: string; AAction: Integer);
 var
   b: TButton;
@@ -1225,12 +1408,18 @@ begin
   b.OnClick := @ButtonClick;
 end;
 
+// Klick nur einplanen, nicht sofort ausfuehren: Die Aktion kann den
+// Detailbereich neu aufbauen und genau diesen Button freigeben,
+// waehrend sein Klick noch laeuft.
 procedure TMainForm.ButtonClick(Sender: TObject);
 begin
   // run after the click: the action may rebuild the detail pane and free the button
   Application.QueueAsyncCall(@ButtonAction, TButton(Sender).Tag);
 end;
 
+// Die drei Detail-Aktionen: Dokumente einer App suchen, zur erstellenden
+// App springen, aehnliche Dokumente suchen. Gesucht wird ueber ein
+// vorbefuelltes Suchfenster, gesprungen ueber OpenPath.
 procedure TMainForm.ButtonAction(Data: PtrInt);
 var
   q: TSearchQuery;
@@ -1259,6 +1448,10 @@ begin
   end;
 end;
 
+// Zusatzdetails je nach Art: Bei Programmen Geode-Daten wie interner Name,
+// Ressourcen, Bibliotheken und Dokumentarten, plus Such-Button, wenn die
+// App Dokumente erzeugt. Bei Dokumenten die erstellende App suchen und
+// entweder Sprung-Button anbieten oder ehrlich sagen, dass sie fehlt.
 procedure TMainForm.ProgramDetails(E: TEntry; const H: TGeosHeader);
 var
   tok, creator, app, s: string;
@@ -1312,6 +1505,10 @@ begin
   end;
 end;
 
+// Ordner-Info fuer den Notizbereich: Langname und Verknuepfungen aus der
+// @DIRNAME.000 (nur die ersten Namen, sonst wird es unlesbar), dazu die
+// GeoManager-Fensterdaten. Fehlt beides, steht da, warum: Unter
+// GeoWorks 1.x gibt es keine langen Ordnernamen.
 function TMainForm.FolderInfo(const APath: string; DN: TDirName): string;
 var
   lines: TStringList;
@@ -1356,6 +1553,10 @@ begin
   end;
 end;
 
+// Detailbereich fuer die Auswahl fuellen. Zuerst das grosse Icon: beste
+// Variante des Besitzers, kleine Icons doppelt gross mit naechstem
+// Nachbarn skaliert, damit sie scharf bleiben. Herkunft farbig: gruen
+// aus Datei/App, grau aus der Datenbank, rot bei Standard-Icon.
 procedure TMainForm.ShowDetail;
 var
   e: TEntry;
@@ -1393,6 +1594,9 @@ begin
   if Pos('Standard', src) > 0 then FSrcLabel.Font.Color := $0000AA
   else if Pos('Datenbank', src) > 0 then FSrcLabel.Font.Color := $555555
   else FSrcLabel.Font.Color := $2C6E2C;
+  // Vor dem Fuellen alle Felder und Buttons des vorigen Eintrags loeschen,
+  // sonst blieben Reste stehen. Pfad und DOS-Name gelten fuer jede Art,
+  // danach verzweigt es nach Ordner, Verknuepfung, GEOS- und DOS-Datei.
   for i := 0 to High(FFieldVals) do FFieldVals[i] := '';
   for i := FButtons.ControlCount - 1 downto 0 do FButtons.Controls[i].Free;
   FFieldVals[F_PFAD] := ExtractFileDir(e.Path);
@@ -1438,6 +1642,9 @@ begin
       FNotes.Text := 'Ziel: ' + ln.TargetText + LineEnding +
         'Das Ziel liegt außerhalb der Installation (z. B. Laufwerk im Emulator).';
   end
+  // GEOS-Datei: Alle Felder aus dem Dateikopf, dazu ProgramDetails fuer
+  // Geode- bzw. Ersteller-Angaben und die GeoManager-Position an die
+  // Notizen angehaengt, wenn eine gespeichert ist.
   else if e.HasHeader then
   begin
     FFieldVals[F_TYP] := h.KindName;
@@ -1480,6 +1687,9 @@ end;
 { ---------------------------------------------------------------------------
   icon gallery }
 
+// Galerie leeren und ihre Bitmaps freigeben; die Moniker selbst gehoeren
+// dem Besitzer und werden hier nicht angefasst. Auswahl zuruecksetzen,
+// damit kein Speichern auf eine alte Variante zeigt.
 procedure TMainForm.ClearGallery;
 var
   i: Integer;
@@ -1490,6 +1700,9 @@ begin
   if FGalleryBox <> nil then FGalleryBox.Invalidate;
 end;
 
+// Alle grafischen Varianten des Icon-Besitzers als Bitmaps sammeln;
+// nichtgrafische Moniker bleiben weg. Die im Detail gezeigte Variante
+// wird als ausgewaehlt markiert und ist die Vorgabe beim Speichern.
 procedure TMainForm.FillGallery(AOwnerSet: TIconSet; Selected: TMoniker);
 var
   m: TMoniker;
@@ -1509,6 +1722,10 @@ begin
   LayoutGallery;
 end;
 
+// Galerie als fliessendes Raster: Zellen mindestens 86 Pixel breit,
+// Umbruch am rechten Rand, Zeilenhoehe nach dem hoechsten Icon plus
+// Beschriftung. Die PaintBox wird so hoch wie der Inhalt, damit die
+// ScrollBox genau den Rest scrollen laesst.
 procedure TMainForm.LayoutGallery;
 var
   i, x, y, rowH, gw, w, hgt: Integer;
@@ -1540,6 +1757,9 @@ begin
   LayoutGallery;
 end;
 
+// Varianten zentriert zeichnen, ausgewaehlte mit Rahmen. Darunter
+// Groesse und Farbstufe, damit man S/W-, 16- und 256-Farben- sowie
+// 24-Bit-Varianten unterscheiden kann, auch wenn sie gleich aussehen.
 procedure TMainForm.GalleryPaint(Sender: TObject);
 const
   FN: array[0..3] of string = ('S/W', '16 Farben', '256 Farben', '24 Bit');
@@ -1590,6 +1810,9 @@ begin
     end;
 end;
 
+// Ausgewaehlte Variante als PNG oder ICO speichern. Eine getippte Endung
+// gewinnt gegen die Dialogauswahl, sonst wird die gewaehlte Endung
+// angehaengt. Dateiname-Vorschlag aus DOS-Name und Icon-Groesse.
 procedure TMainForm.DoSaveIcon(Sender: TObject);
 var
   m: TMoniker;
@@ -1631,6 +1854,8 @@ begin
   Close;
 end;
 
+// Ansicht-Schalter umlegen und neu einlesen. Aktualisieren behaelt die
+// Auswahl ueber ihren Pfad, damit man nach F5 an derselben Stelle steht.
 procedure TMainForm.DoToggle(Sender: TObject);
 begin
   TMenuItem(Sender).Checked := not TMenuItem(Sender).Checked;
@@ -1645,6 +1870,9 @@ begin
   Refresh(sel);
 end;
 
+// Suche oeffnen: Wurzel ist die erkannte Installation, sonst der aktuelle
+// Ordner. Das Suchfenster bekommt Rueckrufe fuer aktuellen Ordner und
+// Sprungziel, damit es das Hauptfenster nicht kennen muss.
 procedure TMainForm.OpenSearch(const Q: TSearchQuery);
 var
   root: string;
@@ -1676,6 +1904,10 @@ begin
   TTokenForm.CreateFor(Self, FCtx.TokenDB, FCtx.TokenDBPath).Show;
 end;
 
+// Ordnerliste als CSV oder HTML exportieren. Vorher EnsureIcons, damit
+// auch das letzte Icon aufgeloest ist, nicht nur die sichtbaren. Zeilen
+// und Bilder laufen in parallelen Arrays gleicher Reihenfolge; CSV nimmt
+// nur die Zeilen, HTML bettet die Icons mit ein.
 procedure TMainForm.ExportList(const Kind: string);
 var
   d: TSaveDialog;
@@ -1743,6 +1975,9 @@ begin
 end;
 
 type
+  // Kleiner Helfer, weil der Export eine Methode als Fortschritts-Rueckruf
+  // braucht. ProcessMessages haelt das Fenster waehrend des Exports
+  // reaktionsfaehig und zeigt den Zaehler in der Statuszeile.
   TProgressHelper = class
     Status: TStatusBar;
     procedure Prog(K, N: Integer);
@@ -1754,6 +1989,9 @@ begin
   Application.ProcessMessages;
 end;
 
+// Alle Icons der Token-Datenbank in einen Zielordner exportieren, auf
+// Wunsch mit allen Varianten. Sanduhr-Cursor und Fortschritt, weil das
+// viele Dateien sein koennen; am Ende Anzahl und Uebersichtsdateien melden.
 procedure TMainForm.DoExportTokenDB(Sender: TObject);
 var
   d: TSelectDirectoryDialog;
@@ -1789,6 +2027,9 @@ begin
   end;
 end;
 
+// Explorer-Eintrag nur nach ausdruecklicher Bestaetigung und nur fuers
+// eigene Benutzerkonto eintragen bzw. entfernen. Fehler werden mit der
+// Originalmeldung gezeigt statt verschluckt.
 procedure TMainForm.DoRegister(Sender: TObject);
 begin
   if MessageDlg(APP_NAME, 'Im Kontextmenü des Windows-Explorers wird für Ordner und GEOS-Dateien ' +
@@ -1816,6 +2057,8 @@ begin
   end;
 end;
 
+// Info-Dialog aus der Formular-Unit anzeigen; hier steht nur der Aufruf,
+// damit das Hauptfenster keine Dialog-Details kennen muss.
 procedure TMainForm.DoAbout(Sender: TObject);
 begin
   ShowAbout(Self);
