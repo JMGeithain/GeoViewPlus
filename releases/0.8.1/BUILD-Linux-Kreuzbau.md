@@ -7,14 +7,12 @@ gekreuzt gebaut wurden. Der Quelltext bleibt dabei unverändert.
 
 ## Fertige EXEs
 
-Die gekreuzten Builds liegen in `windows/`:
+Die gekreuzten Builds liegen in `windows/`, je ein ZIP mit `GeoViewPlus.exe` und README:
 
-| Datei | Ziel | SHA-256 |
-|---|---|---|
-| `windows/GeoViewPlus.exe` | 32 Bit (i386), Windows 7 oder neuer | `394b372617d3e3efc38b4d71e0b18bde831086dd1366a2fedb38575435169d13` |
-| `windows/GeoViewPlus-x64.exe` | 64 Bit (x86-64), Windows 7 oder neuer | `b1776f55de3aa87c286931dd79bf9ac411bd4ecea3c2b2c8e636d8a9514b829a` |
-| `windows/GeoViewPlus-0.8.1-win32.zip` | 32 Bit, EXE und README | `cbf4a0614d05442d40b2466a7d40285f59fbf5180c1348324bdd620c10e0e06e` |
-| `windows/GeoViewPlus-0.8.1-win64.zip` | 64 Bit, EXE und README | `bffdb64e2edc9c4061186fb43a843577b1ce75c4797b1b9a058b54cb916cad9e` |
+| Datei | Ziel | SHA-256 des ZIP | SHA-256 der EXE |
+|---|---|---|---|
+| `GeoViewPlus-0.8.1-win32.zip` | 32 Bit (i386), Windows 7 oder neuer | `cbf4a0614d05442d40b2466a7d40285f59fbf5180c1348324bdd620c10e0e06e` | `394b372617d3e3efc38b4d71e0b18bde831086dd1366a2fedb38575435169d13` |
+| `GeoViewPlus-0.8.1-win64.zip` | 64 Bit (x86-64), Windows 7 oder neuer | `bffdb64e2edc9c4061186fb43a843577b1ce75c4797b1b9a058b54cb916cad9e` | `b1776f55de3aa87c286931dd79bf9ac411bd4ecea3c2b2c8e636d8a9514b829a` |
 
 Beide EXEs sind native Windows-Programme (PE, GUI-Subsystem, Untergruppe 4.0) ohne DLLs.
 Das Manifest enthält Common-Controls 6.0, `asInvoker`, DPI-Awareness und die supportedOS-Einträge

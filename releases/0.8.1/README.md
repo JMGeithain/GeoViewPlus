@@ -68,6 +68,9 @@ In der Lazarus-IDE: `GeoViewPlus.lpi` öffnen, Start → Kompilieren.
 
     lazbuild --os=win32 --cpu=i386 GeoViewPlus.lpi
 
+**Unter Linux** für Windows bauen: [BUILD-Linux-Kreuzbau.md](BUILD-Linux-Kreuzbau.md) von Nico (nschulux).
+Fertige Programme für 32 und 64 Bit liegen in `windows/`.
+
 Vergleichstest (Konsole, Free Pascal mit LazUtils):
 
     fpc -O2 -Fu.. -Fi.. -Fu<lazarus>\components\lazutils\lib\x86_64-win64 test\dump.lpr
