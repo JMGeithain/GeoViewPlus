@@ -6,12 +6,10 @@ Vorbild ist GeoView von Rainer Bettsteller.
 
 ## Aktuelle Version: 0.8.1
 
-**[Herunterladen](https://github.com/JMGeithain/GeoViewPlus/releases/tag/v0.8.1)**
-
-| Datei | Für |
+| Herunterladen | Für |
 |---|---|
-| `GeoViewPlus-0.8.1-win64.zip` | 64-Bit-Windows ab Windows 7 |
-| `GeoViewPlus-0.8.1-win32.zip` | 32-Bit-Windows ab Windows 7, läuft auch auf 64-Bit-Windows |
+| [GeoViewPlus-0.8.1-win64.zip](https://github.com/JMGeithain/GeoViewPlus/raw/main/releases/0.8.1/windows/GeoViewPlus-0.8.1-win64.zip) | 64-Bit-Windows ab Windows 7 |
+| [GeoViewPlus-0.8.1-win32.zip](https://github.com/JMGeithain/GeoViewPlus/raw/main/releases/0.8.1/windows/GeoViewPlus-0.8.1-win32.zip) | 32-Bit-Windows ab Windows 7, läuft auch auf 64-Bit-Windows |
 
 ZIP entpacken und `GeoViewPlus.exe` starten. Eine Installation ist nicht nötig, weitere Dateien
 auch nicht. Die Programme sind nicht signiert, deshalb kann Windows beim ersten Start warnen.
