@@ -16,7 +16,8 @@ Die gekreuzten Builds liegen in `windows/`, je ein ZIP mit `GeoViewPlus.exe` und
 
 Beide EXEs sind native Windows-Programme (PE, GUI-Subsystem, Untergruppe 4.0) ohne DLLs.
 Das Manifest enthält Common-Controls 6.0, `asInvoker`, DPI-Awareness und die supportedOS-Einträge
-bis Windows 10. **Ein Laufzeittest auf Windows stand beim Erstellen dieses PRs noch aus.**
+bis Windows 10. Johannes Möller hat beide Fassungen am 30.12.2026 unter Windows
+erfolgreich getestet.
 
 ## Voraussetzungen (Linux x86-64, ohne root)
 
